@@ -34,6 +34,24 @@ for(const [name,hash]of Object.entries(inputs.files)){
 await cdpPortFree(port);mkdirSync(out,{recursive:true});
 const chrome=spawn(chromePath,['--headless=new',...chromeGpuFlags,`--remote-debugging-port=${port}`,`--user-data-dir=${join(tmpdir(),'terraform-ui-previews-'+port)}`,'--window-size=1440,900','--no-first-run','about:blank'],{stdio:'ignore'});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// Headless Chrome 159 on Linux draws a WebGPU canvas into a 2D canvas as black under the flags it needs there (chrome.mjs), while the bitmap
+// taken from an OffscreenCanvas holds the picture. Run in the page before its own code: a WebGPU canvas is an OffscreenCanvas, and copied so.
+function copyThroughBitmap(){
+ const surfaces=new WeakMap(),own=HTMLCanvasElement.prototype.getContext,draw=OffscreenCanvasRenderingContext2D.prototype.drawImage;
+ HTMLCanvasElement.prototype.getContext=function(type,...rest){
+  if(type!=='webgpu')return own.call(this,type,...rest);
+  let surface=surfaces.get(this);
+  if(!surface){
+   surface=new OffscreenCanvas(this.width,this.height);surfaces.set(this,surface);
+   for(const size of ['width','height'])Object.defineProperty(this,size,{get:()=>surface[size],set:v=>{surface[size]=v;}});
+  }
+  return surface.getContext('webgpu',...rest);
+ };
+ OffscreenCanvasRenderingContext2D.prototype.drawImage=function(source,...rest){
+  const surface=surfaces.get(source);if(!surface)return draw.call(this,source,...rest);
+  const bitmap=surface.transferToImageBitmap();try{draw.call(this,bitmap,...rest);}finally{bitmap.close();}
+ };
+}
 let ws;
 try{
   for(let i=0;i<100&&!ws;i++){try{const tab=(await(await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t=>t.type==='page');if(tab)ws=new WebSocket(tab.webSocketDebuggerUrl);}catch{}if(!ws)await sleep(150);}
@@ -42,6 +60,7 @@ try{
   const send=(method,params={})=>new Promise(r=>{const n=++id;pending.set(n,r);ws.send(JSON.stringify({id:n,method,params}));});
   const ev=async expression=>{const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.result?.exceptionDetails)throw Error(JSON.stringify(r.result.exceptionDetails));return r.result.result.value;};
   const ready=async()=>{for(let i=0;i<480;i++){if(await ev('!!window.sculptCanvas&&!!window.sculptRegion&&sculptRegion.canExport()')){await ev('sculptCanvas.idle()');return;}await sleep(150);}throw Error('Preview renderer did not become ready: '+errors.join('\n'));};
+  if(process.platform==='linux'){await send('Page.enable');await send('Page.addScriptToEvaluateOnNewDocument',{source:`(${copyThroughBitmap})()`});}
   await send('Runtime.enable');await send('Page.navigate',{url:`${server}/?biome=green&mapX=4&mapY=4&scratch=hover-previews&gpuMB=512&heapMB=1536`});await ready();
   // A fixed art-only crop. All variants keep the same seed, light and camera.
   const manifest=worldsOnly&&existsSync(join(out,'manifest.json'))?JSON.parse(readFileSync(join(out,'manifest.json'),'utf8')):{frame:HELP_FRAME,tools:[],controls:{}},written=new Set();
@@ -51,7 +70,7 @@ try{
     await ev(`(async()=>{const b=await sculptCanvas.debugBake({x:180,y:140,width:850,height:620},1);previewAtlas.getContext('2d').drawImage(b,${index*HELP_FRAME.width},0,${HELP_FRAME.width},${HELP_FRAME.height});b.close();})()`);
   };
   const begin=count=>ev(`window.previewAtlas=new OffscreenCanvas(${count*HELP_FRAME.width},${HELP_FRAME.height});previewAtlas.getContext('2d',{alpha:false});true`);
-  const finish=async name=>{const png=await ev(`(async()=>{const blob=await previewAtlas.convertToBlob({type:'image/png'});previewAtlas.width=1;return await new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(blob);});})()`);save(name,Buffer.from(png.split(',')[1],'base64'));console.log(name);};
+  const finish=async name=>{const png=await ev(`(async()=>{const d=new Uint32Array(previewAtlas.getContext('2d').getImageData(0,0,previewAtlas.width,previewAtlas.height).data.buffer);window.previewDrawn=d.some(v=>v!==d[0]);const blob=await previewAtlas.convertToBlob({type:'image/png'});previewAtlas.width=1;return await new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(blob);});})()`);const bytes=Buffer.from(png.split(',')[1],'base64');if(!await ev('previewDrawn'))throw Error(`${name} came out one color: the browser did not copy the map's canvas.`);save(name,bytes);console.log(name);};
   if(!worldsOnly){
   for(const tool of HELP_TOOLS){await begin(1);await render(tool,{},0);await finish(helpImage({tool}));manifest.tools.push(tool);}
   for(const [id,c] of Object.entries(HELP_CONTROLS)){
