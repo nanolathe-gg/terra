@@ -28,6 +28,15 @@ const coastHeight = ['heights', [], {
     return Math.max(0, Math.min(175, Math.round(32 + (y - 16 + Math.sin(x * .36) * 2) * 23)));
   })).toString('base64'),
 }];
+// A desert mesa whose top rises gently through the cap section of the world's rock column (58 to 69 above the plain at 84). Uniform cap color
+// holds that section's level ground to its main bed, so a top that is higher, or lies in one bed, shows nothing.
+const capTop = ['heights', [], {
+  width: 33, height: 33, cell: 24, x: 176, y: 144, scale: .3, offset: 84,
+  image: Buffer.from(Array.from({length: 33 * 33}, (_, i) => {
+    const x = i % 33 - 16, y = Math.floor(i / 33) - 16, top = 65 + x * .5 + Math.sin(y * .6) * .9;
+    return Math.round(Math.max(0, Math.min(top, top - (Math.hypot(x / 9, y / 6.5) - .85) * 190)) / .3);
+  })).toString('base64'),
+}];
 const full = [ridge, pond, sand];
 const rockBase = {rockFace: 2.4, faceRock: .95, rockFaceFrom: .32, faceJoint: .95, faceBlock: 3.5, faceLedge: 2.3, faceGrass: .18};
 const rockWeather = {...rockBase, faceBreak: .5, faceSpall: .8, faceRind: .7, faceFresh: .65, faceWet: .5, faceClast: 1.8, faceMineral: .6, shineRock: .45, runoff: 1.1, debrisAmount: .45};
@@ -47,8 +56,9 @@ function worldExample(group, key, beachWorld) {
   if (group === 'Shore pockets' || key === 'iceFrost') return {world: 'ice', strokes: [feature('deep', {diameter: 325, heightReference: 1, elevation: -48, combine: 1, shorePlates: 1, plateMaterial: 2, plateLandPx: 100, plateWaterPx: 85, frostNeedles: 85, plateGap: 35})], base: {frostGaps: .45}};
   if (key === 'sandLight') return {world: 'green', strokes: [wall], base: {...rockBase, debrisAmount: 2, debrisDepth: 11, faceBreak: .9}};
   if (group === 'Sand') return {world: 'desert', strokes: [ridge, sand], base: sandBase};
-  if (group === 'Strata' || group === 'Base band' || group === 'Cap color' || group === 'Rock layers')
+  if (group === 'Strata' || group === 'Base band' || group === 'Rock layers')
     return {world: 'desert', strokes: [wall], base: {...rockBase, strata: .88, faceStrata: .18, faceLamina: 2.6, baseBand: .92, bedDip: 1.3, faceFold: 8}};
+  if (group === 'Cap color') return {world: 'desert', strokes: [capTop], base: {...rockBase, strata: .88, faceStrata: .18, faceLamina: 2.6, baseBand: .92, faceFold: 8}};
   if (group === 'Highland ground') return {world: 'lush', strokes: [ridge], base: {highland: 1, highFrom: 27, highReach: 30}};
   if (group === 'Pillow crust') return {world: 'lava', strokes: [steps], base: {lavaCrust: 1, lavaCalm: 1, lavaVeins: .8}};
   if (group === 'Cups, ribs & folds' || group === 'Surface pits') return {world: 'moon', strokes: [ridge], base: {moonCups: .8, moonRibs: .85, moonFolds: .9, pockmark: .85}};
