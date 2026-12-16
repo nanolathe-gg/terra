@@ -1390,8 +1390,9 @@ fn geometryMain(v:VertexOut)->@location(0) vec4f {
         if(site.on||fine.on){
             let ax=select(vec3f(0,0,1),vec3f(1,0,0),abs(normal.z)>.9);let t=normalize(cross(normal,ax));let b=cross(normal,t);
             let e=.75*max(u.chunkScale,1.0);   // voxelGradient's spacing in a 1 px solid
-            let d0=surfaceDetail(hit,site,fine,hit.xy);let d1=surfaceDetail(voxelOffset(hit,t*e),site,fine,hit.xy);let d2=surfaceDetail(voxelOffset(hit,-t*e),site,fine,hit.xy);
-            let d3=surfaceDetail(voxelOffset(hit,b*e),site,fine,hit.xy);let d4=surfaceDetail(voxelOffset(hit,-b*e),site,fine,hit.xy);
+            // The taps are one call in a loop: written out, the driver inlines surfaceDetail five times and the pipeline takes seconds longer to compile.
+            var tapAt=array<vec3f,5>(hit,voxelOffset(hit,t*e),voxelOffset(hit,-t*e),voxelOffset(hit,b*e),voxelOffset(hit,-b*e));var tapped:array<f32,5>;
+            for(var i=0;i<5;i++){tapped[i]=surfaceDetail(tapAt[i],site,fine,hit.xy);}let d0=tapped[0];let d1=tapped[1];let d2=tapped[2];let d3=tapped[3];let d4=tapped[4];
             if(abs(d0)+abs(d1)+abs(d2)+abs(d3)+abs(d4)>0.0){
                 lit=normalize(normal-(t*(d1-d2)+b*(d3-d4))/(2.0*e));
                 let k=.5*(.25*(d1+d2+d3+d4)-d0)/max(e,1.0);

@@ -170,7 +170,9 @@ fn rockDetail(p:vec3f,site:RockSite)->f32 {
     }
     if(u.rock[rs & rockMask].faceLamina>0.0||(site.gathered>0.0&&u.rock[rs & rockMask].faceLedge>0.0)){
         let s1=vec3f(0,0,1);let s2=vec3f(0,0,vs.step);
-        h+=.25*(rockLayers(p-s1,site.gathered)+rockLayers(p+s1,site.gathered)-rockLayers(p-s2,site.gathered)-rockLayers(p+s2,site.gathered))*site.layers*(1.0-.5*site.wear);
+        // One call in a loop, as surfaceDetail's taps (engine-frag.wgsl): the driver inlines every call written out.
+        var tapAt=array<vec3f,4>(p-s1,p+s1,p-s2,p+s2);var tapped:array<f32,4>;for(var i=0;i<4;i++){tapped[i]=rockLayers(tapAt[i],site.gathered);}
+        h+=.25*(tapped[0]+tapped[1]-tapped[2]-tapped[3])*site.layers*(1.0-.5*site.wear);
     }
     return h*site.gain;
 }
