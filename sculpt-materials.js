@@ -333,6 +333,44 @@ export function stagePlan(program) {
   const reads = indices => indices.some(k => stage.has(k)), out = list.findIndex(n => n.type === 'output');
   return {stages: steps.map(i => ({step: i, type: list[i].type, kind: list[i].kind, links: linksOf(i)})), stage, closure, out, mainReads: reads(closure(out)), stageReads: steps.map(i => reads(closure(...linksOf(i))))};
 }
+// The Noise node's kinds, in the order of NODES.noise.kinds: one noise at one size, in 0 to 1. extra: jitter and hex rows for the cell types;
+// length over the node's size, direction and crests for waves.
+const CELL = 'let n=max(1.0,round(graphPeriod/size));var c:GraphCell;if(extra.y>0.0){c=graphHexCell(graphPos(p),n,salt,extra.x);}else{c=graphCell(graphPos(p)/graphPeriod*n,n,salt,extra.x);}';
+const NOISE_BASIS = [
+  'return clamp(.5+.5*smoothNoise(p,size,salt),0.0,1.0);',
+  'return clamp(.5+.65*gradientNoise(p,size,salt),0.0,1.0);',
+  'return clamp(abs(gradientNoise(p,size,salt))*1.8,0.0,1.0);',
+  CELL + 'return clamp(1.0-c.radius,0.0,1.0);',
+  CELL + 'return clamp(c.edge*2.0,0.0,1.0);',
+  CELL + 'return cellHash(c.id+salt+97.0).x;',
+  `let ratio=extra.x;let angle=extra.y*.01745329252;let offset=vec2f(cos(angle),-sin(angle))*size*.35;
+ let base=waveBase(p,size,ratio,extra.y,salt);if(extra.z<=0.0){return clamp(base,0.0,1.0);}
+ let slope=.5+(waveBase(p+offset,size,ratio,extra.y,salt)-waveBase(p-offset,size,ratio,extra.y,salt))/.7;
+ return clamp(mix(base,slope,extra.z),0.0,1.0);`,
+];
+// A kind's functions. A driver inlines every call, so a function that switched on the kind would put all seven in the pipeline at each of a
+// node's calls, and a graph's compile grew to tens of seconds. The kind is part of programKey, so writing it here adds no pipelines. For the
+// same reason the base layer is the loop's first round, not a call of its own.
+const noiseSource = k => `fn noiseBasis${k}(p:vec2f,size:f32,salt:f32,extra:vec3f)->f32{
+ ${NOISE_BASIS[k]}
+}
+// Broad layers add the same noise at twice the size and twice the weight, a layer at a time, so the slider is continuous.
+fn noiseLayers${k}(p:vec2f,size:f32,layers:f32,salt:f32,wave:vec3f)->f32{
+ var sum=0.0;var total=0.0;
+ for(var i=0u;i<=5u;i++){let amount=select(clamp(layers-f32(i)+1.0,0.0,1.0),1.0,i==0u);if(amount<=0.0){break;}
+  let scale=exp2(f32(i));let weight=scale*amount;sum+=noiseBasis${k}(p,size*scale,salt,wave)*weight;total+=weight;}
+ return sum/total;
+}
+// Noise: size, detail, broad layers, seed, then jitter for the cell types, or length, direction and crests for waves. Detail mixes in a
+// layer at half the size.
+fn nNoise${k}(s:MaterialStep,q:vec2f)->vec4f{
+ let size=arg(s,0u);let salt=seeded(379.0,arg(s,3u));
+ let wave=${k === 6 ? 'vec3f(arg(s,4u)/max(size,.001),arg(s,5u),arg(s,6u))' : 'vec3f(arg(s,4u),arg(s,5u),0)'};
+ let a=noiseLayers${k}(q,size,arg(s,2u),salt,wave);
+ if(arg(s,1u)<=0.0){return vec4f(a);}
+ return vec4f(mix(a,noiseLayers${k}(q+vec2f(17,39),size/2.0,arg(s,2u),salt,wave),arg(s,1u)));
+}
+`;
 // The WGSL for a compiled graph: one line a node, in order. A Light or Cavity node reads its height at four neighbors through a
 // function that evaluates that height's own branch at another point. With Blurs, `stages` is the source of a third module: one entry
 // point a stage that computes its node's inputs (stageN), and the passes that make a stage's layer (blurPass, slopePass).
@@ -347,7 +385,7 @@ export function programSource(program, thumbnails = false) {
     const taps = step => ['+vec2f(' + step + ',0)', '-vec2f(' + step + ',0)', '+vec2f(0,' + step + ')', '-vec2f(0,' + step + ')'].map(d => `tap${i}(${point}${d})`).join(',');
     switch (type) {
       case 'warp': return `${kind === 'flow' ? 'nFlow' : kind === 'push' ? 'nPush' : kind === 'snap' ? 'nSnap' : 'nWarp'}(${s},${coords},${value(1, 'vec4f(1)')})`;
-      case 'noise': return `${kind === 'ridged' ? 'nRidged' : kind === 'pixel' ? 'nPixel' : 'nNoise'}(${s},${coords})`;
+      case 'noise': return `${kind === 'ridged' ? 'nRidged' : kind === 'pixel' ? 'nPixel' : 'nNoise' + code[2]}(${s},${coords})`;
       case 'scatter': return `nScatter(${s},${coords},${value(1, 'vec4f(1)')},${links[1] >= 0})`;
       case 'levels': return `nLevels(${s},${value(0, 'vec4f(0)')})`;
       case 'combine': return `nCombine(${s},${value(0, 'vec4f(0)')},${value(1, 'vec4f(0)')},${value(2, 'vec4f(1)')})`;
@@ -362,10 +400,10 @@ export function programSource(program, thumbnails = false) {
       default: return 'vec4f(0)';
     }
   };
-  // Noise kinds share nNoise and tell it which by the instruction's third code, so the index must be the shader's (0 smooth, 1 gradient,
-  // 2 billow, 3 cells, 4 cracks, 5 facets, 6 waves): the order of NODES.noise.kinds.
+  // The noise kinds the graph runs; a thumbnail shows coordinates on a cell pattern (3).
+  const noises = [...new Set([...list.filter(n => n.type === 'noise' && n.code[1] && n.code[2] < NOISE_BASIS.length).map(n => n.code[2]), ...(thumbnails ? [3] : [])])].sort((a, b) => a - b);
   const lines = indices => indices.map(i => `let s${i}=node(${i}u);let v${i}=${call(i, 'point')};`).join('\n');
-  const taps = (stages.length ? STAGE_READ : '') + list.map((n, i) => ['light', 'cavity'].includes(n.type) && n.code[1] && n.links[0] >= 0 ? `fn tap${i}(point:vec2f)->f32{\n${lines(closure(n.links[0]))}\nreturn ${read(i, 0)}.x;\n}` : '').filter(Boolean).join('\n');
+  const taps = (stages.length ? STAGE_READ : '') + noises.map(noiseSource).join('') + list.map((n, i) => ['light', 'cavity'].includes(n.type) && n.code[1] && n.links[0] >= 0 ? `fn tap${i}(point:vec2f)->f32{\n${lines(closure(n.links[0]))}\nreturn ${read(i, 0)}.x;\n}` : '').filter(Boolean).join('\n');
   const all = lines(list.map((_, i) => i)), o = list[out].links;
   // A Slope blur's stage keeps its input's color and its slope's gray in one texel (alpha).
   const stored = st => st.type === 'slopeblur' ? `vec4f(v${st.links[0]}.rgb,${read(st.step, 1)}.x)` : `v${st.links[0]}`;
@@ -383,7 +421,7 @@ ${BLUR_PASS}
 ${SLOPE_PASS}
 ${DIR_PASS}` : null;
   if (thumbnails) {
-    const store = list.map((n, i) => n.type === 'output' ? '' : `textureStore(thumbOut,vec2i(id.xy),${i},vec4f(${n.out === 'coords' ? `vec3f(noiseBasis(3,v${i}.xy,24.0,379.0,vec3f(.8,0,0)))` : n.out === 'color' ? `v${i}.rgb` : `vec3f(v${i}.x)`},1));`).join('\n');
+    const store = list.map((n, i) => n.type === 'output' ? '' : `textureStore(thumbOut,vec2i(id.xy),${i},vec4f(${n.out === 'coords' ? `vec3f(noiseBasis3(v${i}.xy,24.0,379.0,vec3f(.8,0,0)))` : n.out === 'color' ? `v${i}.rgb` : `vec3f(v${i}.x)`},1));`).join('\n');
     return {taps, main: `@group(1) @binding(0) var thumbOut:texture_storage_2d_array<rgba8unorm,write>;
 @group(1) @binding(1) var<uniform> groundJob:vec4u;
 @compute @workgroup_size(8,8)
