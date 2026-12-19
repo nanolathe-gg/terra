@@ -153,6 +153,13 @@ test('Light and Cavity read their height at neighbors through a function of that
   assert.doesNotThrow(() => graph(chain.map(n => n.id === 'c' ? {...n, enabled: false} : n)));
 });
 
+test('a graph’s shader holds the functions of the noise kinds it runs and no others', () => {
+  const m = graph([node('a', 'noise', {kind: 'smooth'}), node('b', 'noise', {kind: 'waves'}), node('off', 'noise', {kind: 'cracks', enabled: false}), node('r', 'noise', {kind: 'ridged'}),
+    node('mix', 'combine', {in: {a: 'a', b: 'b'}}), node('all', 'combine', {in: {a: 'mix', b: 'r'}}), node('o', 'output', {in: {color: 'all', height: 'off'}})]);
+  const kinds = thumbnails => [...programSource(compileMaterial(m), thumbnails).taps.matchAll(/fn nNoise(\d)\(/g)].map(x => +x[1]);
+  assert.deepEqual(kinds(false), [0, 6]); assert.deepEqual(kinds(true), [0, 3, 6], 'a thumbnail shows coordinates on cells');
+});
+
 test('the relief bound follows the graph, and a node shown alone is the same graph with one output', () => {
   assert.equal(materialReliefBound(LIBRARY['red-ground']), 0);
   const desert = LIBRARY['desert-ground'], relief = desert.nodes.find(n => n.type === 'output').params.relief;
