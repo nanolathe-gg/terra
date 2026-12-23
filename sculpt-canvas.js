@@ -8,6 +8,7 @@ import {mountMapExport} from './sculpt-export.js';
 import {mountMapFeatures} from './sculpt-features.js';
 import {mountPassability} from './sculpt-passability-view.js';
 import {pagedBudget,VIEW_CANVASES} from './sculpt-scene.js';
+import {CELL,createCells,claimCells,dropCells,staleCells,cellGrid,maskRects,maskBounds,coverRects,splitRect} from './sculpt-view-cells.js';
 import {warmShapePipelines,feedPasses} from './sculpt-gpu-fields.js';
 import {erosionOf} from './sculpt-erosion.js';
 const $=id=>document.getElementById(id),MB=1024*1024;
@@ -17,7 +18,11 @@ const intersects=(a,b)=>a.x<b.x+b.width && b.x<a.x+a.width && a.y<b.y+b.height &
 const number=(q,key,fallback,min,max)=>clamp(Number(q.get(key))||fallback,min,max);
 
 // The DOM scroll area describes the whole map; both displayed canvases cover
-// only the viewport. Full-resolution chunk images are expendable cache entries.
+// only the viewport. Full-resolution images are expendable cache entries.
+
+// The most output pixels of one final bake: at rest a view is about two of these, so input that arrives meanwhile waits for one of them, not
+// for the whole view. While a gesture is held, and for the ground around the view, a bake is no larger than a 512 px square.
+const FINAL_PIXELS=768*1024,HELD_PIXELS=512*512;
 export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   const map=config.map,query=new URLSearchParams(location.search),viewport=$('viewport'),stage=$('stage');
   config.maskKeys=api.maskKeys; config.gpuBudgetBytes=128*MB;
@@ -46,6 +51,10 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   renderer.buildOutputPipelines().catch(()=>{});erosionOf(renderer).then(erosion=>erosion.mapsPipeline()).catch(()=>{});
   renderer.drawWhileCompiling=true;   // the view keeps a material's last picture while its new pipeline compiles (sculpt-material-cache.js)
   const g=canvas.getContext('2d'),ink=overlay.getContext('2d'),cache=new Map();
+  // cache: the final pictures by place (cacheKey): Fit's tiles, each one bake, and the close view's sheets, whose cells hold the bakes in
+  // `sources` (sculpt-view-cells.js). pictures(): every bake that is on hand.
+  const sources=new Set(),dropSource=s=>{sources.delete(s);renderer.releaseColorTile(s.color);s.color=null;s.heightPatch=null;};
+  const pictures=function*(){for(const e of cache.values())if(!e.cells)yield e;yield* sources;};
   const previewFields=createPreviewFields(renderer.device,api.previewScene);
   const previewLattice=createPreviewLattice(renderer.device,api.previewScene,()=>metrics());
   // The half-level draft reads the quarter level's lattice (its shape and its own coarse Time), so it follows a release without waiting for the
@@ -108,13 +117,13 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   const readScroll=()=>scrollAt=[viewport.scrollLeft,viewport.scrollTop];
   function state() { const [sx,sy]=scrollAt??readScroll(); return {x:sx/(scale||1),y:sy/(scale||1),width:canvas.width/(scale||1),height:canvas.height/(scale||1),scale,overview}; }
   const sourceSample=api.sample;
-  function heightSample(x,y){for(const e of cache.values()){const r=e.heightPatch;if(e.weathered===weatheredView&&r&&x>=r.gridOrigin[0]&&y>=r.gridOrigin[1]&&x<=r.gridOrigin[0]+(r.gridWidth-1)*r.gridSpacing&&y<=r.gridOrigin[1]+(r.gridHeight-1)*r.gridSpacing)return sampleField(r,x,y);}return null;}
+  function heightSample(x,y){for(const e of pictures()){const r=e.heightPatch;if(e.weathered===weatheredView&&r&&x>=r.gridOrigin[0]&&y>=r.gridOrigin[1]&&x<=r.gridOrigin[0]+(r.gridWidth-1)*r.gridSpacing&&y<=r.gridOrigin[1]+(r.gridHeight-1)*r.gridSpacing)return sampleField(r,x,y);}return null;}
   function visibleSample(x,y){return heightSample(x,y)??(weatheredView?sourceSample:api.sampleAuthored??sourceSample)(x,y);}
   function keepHeight(r){return {fields:{h:r.fields.h},gridWidth:r.gridWidth,gridHeight:r.gridHeight,gridSpacing:r.gridSpacing,gridOrigin:r.gridOrigin,bytes:r.fields.h.byteLength};}
   function fixedGPU(external=true) { return (external?(api.gpuBytes?.()??0)+blockBytes+(previewLattice?.bytes()??0):0)+(previewReserved?64*MB:0)+(canvas.width*canvas.height+overlay.width*overlay.height+coarse.width*coarse.height+navigatorCanvas.width*navigatorCanvas.height)*4+(features?.stats?.().imageBytes||0); }
   function steadyGPU() { return fixedGPU()-(api.gpuTransientBytes?.()??0); }   // what a bake budgets against: fixedGPU less the Time pass's memory, gone when the pass ends
   function gpuResident() { return renderer.stats().residentBytes+cacheBytes+fixedGPU(); }
-  function ownedBytes(extra=[]){const buffers=new Set(api.residentBuffers?.()||[]);for(const e of cache.values())if(e.heightPatch)buffers.add(e.heightPatch.fields.h.buffer);for(const a of extra)if(ArrayBuffer.isView(a))buffers.add(a.buffer);const r=renderer.stats();return [...buffers].reduce((n,b)=>n+b.byteLength,0)+r.cpuRetainedBytes+(r.cpuWorkingBytes??0)+(api.workingBytes?.()??0);}
+  function ownedBytes(extra=[]){const buffers=new Set(api.residentBuffers?.()||[]);for(const e of pictures())if(e.heightPatch)buffers.add(e.heightPatch.fields.h.buffer);for(const a of extra)if(ArrayBuffer.isView(a))buffers.add(a.buffer);const r=renderer.stats();return [...buffers].reduce((n,b)=>n+b.byteLength,0)+r.cpuRetainedBytes+(r.cpuWorkingBytes??0)+(api.workingBytes?.()??0);}
   function fieldArrays(r){return [...Object.values(r.fields),...Object.values(r.weather??{}),r.materialField??r.material].filter(ArrayBuffer.isView);}
   // The page heap counts each byte once: our own arrays (ownedBytes), and the rest of the JS heap where the browser reports one. Chrome's usedJSHeapSize
   // already holds ArrayBuffers (measured in Chrome 157, with and without --enable-precise-memory-info; without it the figure lags by up to about two
@@ -127,17 +136,17 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   const reclaimed=typeof FinalizationRegistry==='function'?new FinalizationRegistry(bytes=>{unreclaimed-=bytes;collected.push({bytes,used:performance.memory?.usedJSHeapSize});}):null;
   const otherHeap=owned=>{const used=performance.memory?.usedJSHeapSize;if(!Number.isFinite(used))return 0;collected=collected.filter(c=>c.used===used);return Math.max(0,used-owned-unreclaimed-collected.reduce((n,c)=>n+c.bytes,0));};
   // Over the budget, the fields let go of what they can (api.evict: the spill's copies) and the tiles their height patches.
-  function relieve(){const gone=new Set(api.evict?.()||[]);for(const e of cache.values()){if(e.heightPatch)gone.add(e.heightPatch.fields.h.buffer);e.heightPatch=null;}if(reclaimed)for(const b of gone){unreclaimed+=b.byteLength;reclaimed.register(b,b.byteLength);}}
+  function relieve(){const gone=new Set(api.evict?.()||[]);for(const e of pictures()){if(e.heightPatch)gone.add(e.heightPatch.fields.h.buffer);e.heightPatch=null;}if(reclaimed)for(const b of gone){unreclaimed+=b.byteLength;reclaimed.register(b,b.byteLength);}}
   function checkHeap(r,upload=0){const arrays=fieldArrays(r),owned=ownedBytes(arrays),other=otherHeap(owned);if(owned+other+upload>heapBudget){relieve();if(ownedBytes(arrays)+other+upload>heapBudget)throw new Error('The regional field and weather working set exceeds the JS memory budget.');}}
   api.checkMemory=(extra=0)=>{const m=metrics();if(m.accountedHeapBytes+extra>heapBudget){relieve();if(ownedBytes()+(passability?.stats().bytes||0)+m.otherHeapBytes+extra>heapBudget)throw new Error('The regional field and weather working set exceeds the JS memory budget.');}};
   function metrics() {
     const fields=api.stats?.()??{},render=renderer.stats(),heap=performance.memory?.usedJSHeapSize??0,gpu=gpuResident();
-    const heightBytes=[...new Set([...cache.values()].map(e=>e.heightPatch?.fields.h.buffer).filter(Boolean))].reduce((n,b)=>n+b.byteLength,0),owned=ownedBytes()+(passability?.stats().bytes||0),other=otherHeap(owned),accounted=owned+other;
+    const heightBytes=[...new Set([...pictures()].map(e=>e.heightPatch?.fields.h.buffer).filter(Boolean))].reduce((n,b)=>n+b.byteLength,0),owned=ownedBytes()+(passability?.stats().bytes||0),other=otherHeap(owned),accounted=owned+other;
     peakGPU=Math.max(peakGPU,gpu);peakHeap=Math.max(peakHeap,heap);peakAccountedHeap=Math.max(peakAccountedHeap,accounted);
     find('[data-memory]').textContent=`Terrain ${(gpu/MB).toFixed(1)} / ${gpuBudget/MB} MiB · heap ${(accounted/MB).toFixed(1)} / ${heapBudget/MB} MiB · ${cache.size} cached · ${evictions} evictions · ${canonicalSize}px bake${terrainBudget.reason?' · '+terrainBudget.reason:''}`;
-    return {reusedBakes:reused,gpuBytes:gpu,peakGPUBytes:peakGPU,heapBytes:heap,peakHeapBytes:peakHeap,accountedHeapBytes:accounted,peakAccountedHeapBytes:peakAccountedHeap,ownedArrayBytes:owned,otherHeapBytes:other,gpuBudget,budgetReason:terrainBudget.reason,heapBudget,cacheBytes,heightBytes,cachedChunks:cache.size,previewQuality:quality,previewPixels:gesture?.previewPixels??null,previewLoad:previewLoad.stats(),previewBlocks:blocks.size,previewBlockBytes:blockBytes,preview:previewFields.stats(),previewLattice:previewLattice?.stats()??null,finalizing,dirtyChunks:[...cache.values()].filter(e=>e.dirty).length,dirtyMarks,retainedInvalidations,evictions,bakes,hits,rebakes,levels:{quarter:[...cache.values()].filter(e=>(e.scale??1)>1).length,final:[...cache.values()].filter(e=>(e.scale??1)===1).length,quarterBytes:[...cache.values()].filter(e=>(e.scale??1)>1).reduce((n,e)=>n+e.bytes,0)},canonicalChunkSize:canonicalSize,displayChunkSize:viewChunkSize(),field:fields,renderer:render,strokeMilliseconds:strokeTimes.slice(),frameMilliseconds:frameTimes.slice()};
+    return {reusedBakes:reused,gpuBytes:gpu,peakGPUBytes:peakGPU,heapBytes:heap,peakHeapBytes:peakHeap,accountedHeapBytes:accounted,peakAccountedHeapBytes:peakAccountedHeap,ownedArrayBytes:owned,otherHeapBytes:other,gpuBudget,budgetReason:terrainBudget.reason,heapBudget,cacheBytes,heightBytes,cachedChunks:cache.size,previewQuality:quality,previewPixels:gesture?.previewPixels??null,previewLoad:previewLoad.stats(),previewBlocks:blocks.size,previewBlockBytes:blockBytes,preview:previewFields.stats(),previewLattice:previewLattice?.stats()??null,finalizing,dirtyChunks:[...cache.values()].filter(e=>e.cells?e.cells.source.some((s,i)=>s&&e.cells.stale[i]):e.dirty).length,finalBakes:sources.size,dirtyMarks,retainedInvalidations,evictions,bakes,hits,rebakes,levels:{quarter:[...cache.values()].filter(e=>(e.scale??1)>1).length,final:[...cache.values()].filter(e=>(e.scale??1)===1).length,quarterBytes:[...cache.values()].filter(e=>(e.scale??1)>1).reduce((n,e)=>n+e.bytes,0)},canonicalChunkSize:canonicalSize,displayChunkSize:viewChunkSize(),field:fields,renderer:render,strokeMilliseconds:strokeTimes.slice(),frameMilliseconds:frameTimes.slice()};
   }
-  function remove(key) { const e=cache.get(key);if(!e)return;renderer.releaseColorTile(e.color);e.bitmap.close?.();cacheBytes-=e.bytes;cache.delete(key);evictions++; }
+  function remove(key) { const e=cache.get(key);if(!e)return;if(e.cells){dropCells(e.cells,dropSource);e.bitmap.width=e.bitmap.height=0;}else e.bitmap.close?.();cacheBytes-=e.bytes;cache.delete(key);evictions++; }
   // H6b: a bake from the GPU buffers records how many changes had been announced when it took them; it is still good if none announced since touched
   // its input (an edit elsewhere on the map, or a later move of the same stroke over other chunks, does not throw it away).
   const rev={B:0,C:0,D:0,E:0,F:0},changeLog=[];let lastInput=null;
@@ -166,9 +175,11 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
       changeLog.push({serial,stage,rect,refinement});if(changeLog.length>256)changeLog.shift();
       if(!rect){editWide=true;editRect=null;}
       else if(stage==='A'&&!editWide){const a=editRect,x=a?Math.min(a.x,rect.x):rect.x,y=a?Math.min(a.y,rect.y):rect.y;editRect={x,y,width:(a?Math.max(a.x+a.width,rect.x+rect.width):rect.x+rect.width)-x,height:(a?Math.max(a.y+a.height,rect.y+rect.height):rect.y+rect.height)-y};}
-      for(const e of cache.values())if(!(refinement&&(e.fit||e.weathered===false))&&(!rect||intersects(rect,e.input??e))){
-        if(stage<='E'){renderer.releaseColorTile(e.color);e.color=null;e.finalCostMs=null;e.finalCostBudget=null;}
-        if(!e.dirty){dirtyMarks++;tiles++;}e.dirty=true;retainedInvalidations++;
+      for(const e of cache.values())if(!(refinement&&(e.fit||e.weathered===false))&&(e.cells||!rect||intersects(rect,e.input??e))){
+        let hit=!e.cells,fresh=!e.cells&&!e.dirty;
+        if(e.cells)staleCells(e.cells,rect,(source,now)=>{hit=true;fresh||=now;if(stage<='E'&&source.color!==undefined){renderer.releaseColorTile(source.color);source.color=source.finalCostMs=source.finalCostBudget=null;}});
+        else e.dirty=true;
+        if(fresh){dirtyMarks++;tiles++;}if(hit)retainedInvalidations++;
       }
       for(const e of blocks.values())if(!(refinement&&e.lattice)&&(!rect||intersects(rect,e.input??e))){if(stage<='E'){renderer.releaseColorTile(e.color);e.color=null;}e.dirty=true;}
       // Inputs invalidate metadata, not retained pixels. Replaying unchanged
@@ -232,9 +243,10 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
     if(busy)return false;
     if(navigating())return true;
     if(!drawing&&!pending&&!ladderTimer&&!pipelineWaits.size)return false;
-    const v=state(),size=overview?256*displayLevel():viewChunkSize(),level=overview?displayLevel():detailLevel();
+    if(!overview)return staleGround(state()).grid.count>0;
+    const v=state(),level=displayLevel(),size=256*level;
     for(let y=Math.max(0,Math.floor(v.y/size))*size;y<Math.min(map.height,v.y+v.height);y+=size)for(let x=Math.max(0,Math.floor(v.x/size))*size;x<Math.min(map.width,v.x+v.width);x+=size){
-      const e=cache.get(cacheKey({x,y},size));if(!e||e.dirty||e.weathered&&!(e.weatherRevB>=rev.B)||!colorCovers(e,v)||(level<2?offLevel(e,level):(e.scale??1)>level))return true;
+      const e=cache.get(cacheKey({x,y},size));if(!e||e.dirty||e.weathered&&!(e.weatherRevB>=rev.B)||(level<2?offLevel(e,level):(e.scale??1)>level))return true;
     }
     return false;
   }
@@ -262,14 +274,15 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
     try{await previewLattice.feed(region,{weather:true,signal,stale});}
     finally{if(finalizing&&!interacting())previewLattice.trim();}
   }
-  // prior: the cached picture this bake replaces. A final view tile whose inputs check the same as prior's (digest) keeps prior's picture.
-  // The checksum a final view tile's picture can be kept under: prior's, when nothing world-wide changed since prior's bake in the stages after
-  // the fields (C: bake to F: palette). The checksum holds the inputs, settings and specialization, not the material textures, palette or tables a
+  // The checksum a final bake's cells can be kept under: prior's, when nothing world-wide changed since it in the stages after the fields
+  // (C: bake to F: palette). The checksum holds the inputs, settings and specialization, not the material textures, palette or tables a
   // world change regenerates.
-  const keepable=(prior,scale,weathered)=>prior?.fed&&prior.bitmap&&typeof prior.digest==='string'&&prior.scale===scale&&prior.weathered===weathered&&!prior.block&&['C','D','E','F'].every(k=>prior.rev?.[k]===rev[k])?prior.digest:null;
-  // check: only prior's checksum is compared (prior kept), and {pending} comes back without waiting for the GPU: a promise of the kept entry, or null.
+  const keepable=(prior,scale,weathered)=>prior?.fed&&prior.count>0&&typeof prior.digest==='string'&&prior.scale===scale&&prior.weathered===weathered&&!prior.block&&['C','D','E','F'].every(k=>prior.rev?.[k]===rev[k])?prior.digest:null;
+  // check: nothing is drawn. The inputs of prior's own rectangle are compared with its checksum, and {pending} comes back without waiting for
+  // the GPU: a promise of the entry its pixels now stand for, or null when they changed.
   // read: a pixel read's bake (inspectNow), which may come between a frame's previews without starting the view's final refinement.
-  async function bake(rect,exportArt=false,signal,stale=null,scale=1,fit=false,block=false,prior=null,check=false,raster={pixelScale:scale,fastRaster:false},read=false) {
+  // compose(picture, entry): takes the pixels straight from the renderer's canvas (composeFinal), in place of a bitmap of the bake's own.
+  async function bake(rect,exportArt=false,signal,stale=null,scale=1,fit=false,block=false,prior=null,check=false,raster={pixelScale:scale,fastRaster:false},read=false,compose=null) {
     // Wait before preparing fields, too: a queued tile must not start a costly
     // paged replay for a viewport that has moved while the GPU was occupied.
     // One tile's GPU work may still run: this tile prepares beside it (the queue keeps their order), and the wait bounds the GPU work in flight.
@@ -322,36 +335,36 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
       // Its pages stay cached after the lease is released. Direct readers
       // and export still complete their requested bake.
       if(!exportArt&&!block&&!fit&&stale&&pipelineWaits.has(renderer.specKey().key))return null;
-      const required=renderer.requiredRegion(request,options),estimate=renderer.estimate(required,rect.width,rect.height,feed.maskCount,scale,raster),ow=Math.ceil(rect.width/pixel),oh=Math.ceil(rect.height/pixel),copyBytes=ow*oh*8,room=gpuBudget-steadyGPU()-estimate.retainedBytes-estimate.workingBytes-copyBytes;
+      const required=renderer.requiredRegion(request,options),estimate=renderer.estimate(required,rect.width,rect.height,feed.maskCount,scale,raster),ow=Math.ceil(rect.width/pixel),oh=Math.ceil(rect.height/pixel),copyBytes=ow*oh*4+(compose?newSheetBytes(rect,scale):ow*oh*4),room=gpuBudget-steadyGPU()-estimate.retainedBytes-estimate.workingBytes-copyBytes;
       // A level whose view does not fit beside the bake would have each tile evict the last, and every repaint would bake them all again.
       if(scale<1&&room<detailBytes(scale))throw new Error(`nanolathe: a view at level ${scale} needs more of GPU memory than the budget leaves`);
       // Cold page preparation may grow residency after the pure plan. Replan
       // before allocating, preserving every visible final image.
       if(block&&[...cache.values()].filter(e=>intersects(e,state())).reduce((n,e)=>n+e.bytes,0)>room){previewRejects.add(previewSignature(rect,scale,required,estimate));if(previewRejects.size>128)previewRejects.delete(previewRejects.values().next().value);const error=Error('Preview page residency grew; replan at the current budget.');error.name='PreviewReplan';throw error;}
+      // The same holds for a final: one that would put out the picture on screen is planned again in smaller rectangles (planFinals), down to
+      // the size where the view itself is what does not fit.
+      if((compose||check)&&visibleBytes()>room){
+        if(check)return null;
+        if(rect.width*rect.height>256*256){capFinals(ow*oh/2);const error=Error('A final bake grew; replan at the current budget.');error.name='PreviewReplan';throw error;}
+      }
       trimTo(room,block);
       renderer.setBudget(gpuBudget,steadyGPU()+cacheBytes+copyBytes);signal?.throwIfAborted();
       const measureFinal=!exportArt&&!block&&!fit&&scale===detailLevel()&&!api.previewActive?.()&&(!api.canExport||api.canExport());
-      // prior's picture is kept only while prior is still a cached entry: trimTo (just above, or from an input while the draw waits) and
-      // remove() close the bitmap of an entry they drop.
-      const cached=()=>[...cache.values()].includes(prior);
-      const view=!exportArt&&!block&&!fit,reuse=view&&cached()?keepable(prior,scale,readWeather):null;
+      const view=!exportArt&&!block&&!fit,reuse=check?keepable(prior,scale,readWeather):null;
       if(check&&!reuse)return null;
-      const drawTile=digest=>renderer.renderChunk(request,{...options,quality:'full',feed,scale,signal,stale,preview:block,...raster,deferPipelines:!exportArt,deferCompletion:!fit&&!exportArt,digest});
       const atSerial=lattice?sourceSerial:serial,atRev=lattice?sourceRev:{...rev};
-      let result=await drawTile(view?{reuse,check}:null);
-      if(result.reused&&!cached())result=await drawTile({reuse:null});   // prior was dropped while the check ran: the tile is drawn after all
-      const entryFor=bitmap=>({...rect,bitmap,bytes:ow*oh*4,digest:null,kept:false,scale,pixel,fit,lattice:Boolean(lattice),weathered:readWeather,fed:true,serial:atSerial,rev:atRev,shapeRev:feed.revision,pipelineKey:result.pipelineKey,weatherRevB:fit?null:feed.weatherRevB,level:scale,input:{x:required.gridOrigin[0],y:required.gridOrigin[1],width:(required.gridWidth-1)*required.gridSpacing,height:(required.gridHeight-1)*required.gridSpacing},heightPatch:null,late:block?result.late??null:null});
-      const kept=entry=>{entry.digest=reuse;entry.kept=true;entry.pipelineKey=prior.pipelineKey;entry.finalCostMs=prior.finalCostMs;entry.finalCostBudget=prior.finalCostBudget;return entry;};
-      // A kept picture is prior's bitmap; the caller replaces prior with it only while prior is still the cached entry.
-      if(check)return {pending:result.check.then(d=>{if(d!==reuse)return null;reused++;metrics();return kept(entryFor(prior.bitmap));},()=>null)};
-      if(result.reused)reused++;else bakes++;
-      const bitmap=result.reused?prior.bitmap:block?new OffscreenCanvas(ow,oh):await createImageBitmap(result.canvas,0,0,ow,oh,{colorSpaceConversion:'none'});
+      const result=await renderer.renderChunk(request,{...options,quality:'full',feed,scale,signal,stale,preview:block,...raster,deferPipelines:!exportArt,deferCompletion:!fit&&!exportArt,digest:view?{reuse,check}:null});
+      const entryFor=bitmap=>({...rect,bitmap,bytes:ow*oh*4,digest:null,scale,pixel,fit,lattice:Boolean(lattice),weathered:readWeather,fed:true,serial:atSerial,rev:atRev,shapeRev:feed.revision,pipelineKey:result.pipelineKey,weatherRevB:fit?null:feed.weatherRevB,level:scale,apron:renderer.inputApron(request),color:null,input:{x:required.gridOrigin[0],y:required.gridOrigin[1],width:(required.gridWidth-1)*required.gridSpacing,height:(required.gridHeight-1)*required.gridSpacing},heightPatch:null,late:block?result.late??null:null});
+      if(check)return {pending:result.check.then(d=>{if(d!==reuse)return null;reused++;metrics();return entryFor(null);},()=>null)};
+      bakes++;
+      const bitmap=compose?null:block?new OffscreenCanvas(ow,oh):await createImageBitmap(result.canvas,0,0,ow,oh,{colorSpaceConversion:'none'});
       if(block)bitmap.getContext('2d').drawImage(result.canvas,0,0,ow,oh);
       const entry=entryFor(bitmap);
-      // A drawn tile's checksum arrives after its GPU work; until then the tile cannot be kept on a later check.
-      if(!result.reused)Promise.resolve(result.digest).then(d=>{entry.digest=d??null;},()=>{});
-      if(result.reused)kept(entry);
-      else if(measureFinal)renderer.previousChunk.then(()=>{if(!changedSince(atSerial,entry.input,'E')){entry.finalCostMs=performance.now()-costAt;entry.finalCostBudget=costBudget;}},()=>{});
+      // The checksum arrives after the GPU work; until then the picture cannot be kept on a later check.
+      Promise.resolve(result.digest).then(d=>{entry.digest=d??null;},()=>{});
+      // The cost is kept as a 512 px square's, whatever the bake's size.
+      if(measureFinal)renderer.previousChunk.then(()=>{if(!changedSince(atSerial,entry.input,'E')){entry.finalCostMs=(performance.now()-costAt)*Math.min(1,512*512/(ow*oh));entry.finalCostBudget=costBudget;}},()=>{});
+      compose?.(result.canvas,entry);
       const key=rect.x+','+rect.y+','+canonicalSize+','+scale;if(bakedBefore.has(key))rebakes++;if(bakedBefore.size>=4096)bakedBefore.clear();bakedBefore.add(key);metrics();return entry;
     }finally{feed.release?.();}
     const fields=await region(request,options,signal,readWeather);
@@ -359,10 +372,11 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
     if(stale?.())throw new DOMException('The scene changed under a queued bake.','AbortError');
     const required=renderer.requiredRegion(request,options),estimate=renderer.estimate({...required,gridWidth:fields.gridWidth,gridHeight:fields.gridHeight},rect.width,rect.height,fields.maskPlanes?.length??api.maskKeys.length);
     checkHeap(fields,estimate.cpuPeakBytes);
-    const copyBytes=rect.width*rect.height*8;trimTo(gpuBudget-steadyGPU()-estimate.retainedBytes-estimate.workingBytes-copyBytes);
+    const copyBytes=rect.width*rect.height*4+(compose?newSheetBytes(rect,1):rect.width*rect.height*4);trimTo(gpuBudget-steadyGPU()-estimate.retainedBytes-estimate.workingBytes-copyBytes);
     renderer.setBudget(gpuBudget,steadyGPU()+cacheBytes+copyBytes);signal?.throwIfAborted();
     const atSerial=serial,atRev={...rev},result=await renderer.renderChunk(fields,{...options,quality:'full',signal,stale,deferPipelines:!exportArt,deferCompletion:!exportArt});bakes++;
-    const bitmap=await createImageBitmap(result.canvas,0,0,rect.width,rect.height,{colorSpaceConversion:'none'}),entry={...rect,bitmap,bytes:rect.width*rect.height*4,weathered:readWeather,serial:atSerial,rev:atRev,shapeRev:fields.revision,weatherRevB:fields.weatherRevB??(readWeather?-1:atRev.B),level:1,input:{x:fields.gridOrigin[0],y:fields.gridOrigin[1],width:(fields.gridWidth-1)*fields.gridSpacing,height:(fields.gridHeight-1)*fields.gridSpacing},heightPatch:keepHeight(fields)};
+    const bitmap=compose?null:await createImageBitmap(result.canvas,0,0,rect.width,rect.height,{colorSpaceConversion:'none'}),entry={...rect,bitmap,bytes:rect.width*rect.height*4,scale:1,apron:renderer.inputApron(request),color:null,weathered:readWeather,serial:atSerial,rev:atRev,shapeRev:fields.revision,weatherRevB:fields.weatherRevB??(readWeather?-1:atRev.B),level:1,input:{x:fields.gridOrigin[0],y:fields.gridOrigin[1],width:(fields.gridWidth-1)*fields.gridSpacing,height:(fields.gridHeight-1)*fields.gridSpacing},heightPatch:keepHeight(fields)};
+    compose?.(result.canvas,entry);
     const key=rect.x+','+rect.y+','+canonicalSize;if(bakedBefore.has(key))rebakes++;if(bakedBefore.size>=4096)bakedBefore.clear();bakedBefore.add(key);metrics();return entry;
   }
   // H7 2a: the overview is sampled once per edit, over the edit's dirty rectangle only, in slices that leave the frame free.
@@ -437,25 +451,104 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   // A tile's edges snap to whole canvas pixels. At a fractional offset (a fractional scroll on a 2x screen, or a zoom that is not
   // a whole number) two neighboring tiles each cover only part of their shared pixel, and the coarse picture underneath showed
   // through as a 1 px line. Neighbors round the same edge the same way, so they meet exactly.
-  function colorCovers(e,v){
-    if(!e.colorRect)return true;v??=state();if(!intersects(e,v))return true;
-    const r=e.colorRect;return r.x<=Math.max(e.x,v.x)&&r.y<=Math.max(e.y,v.y)&&r.x+r.width>=Math.min(e.x+e.width,v.x+v.width)&&r.y+r.height>=Math.min(e.y+e.height,v.y+v.height);
+  // ---- the close view's sheets and their cells (sculpt-view-cells.js)
+  const sheetSpan=(x,span)=>Math.min(viewChunkSize(),span-x);
+  function eachSheet(rect,fn){const size=viewChunkSize();for(let y=Math.max(0,Math.floor(rect.y/size)*size);y<Math.min(map.height,rect.y+rect.height);y+=size)for(let x=Math.max(0,Math.floor(rect.x/size)*size);x<Math.min(map.width,rect.x+rect.width);x+=size)fn(x,y,cacheKey({x,y},size));}
+  const meet=(a,b)=>{const x=Math.max(a.x,b.x),y=Math.max(a.y,b.y);return {x,y,width:Math.min(a.x+a.width,b.x+b.width)-x,height:Math.min(a.y+a.height,b.y+b.height)-y};};
+  const visibleBytes=(v=state())=>{let n=0;for(const e of cache.values())if(intersects(e,v))n+=e.bytes;return n;};
+  function newSheetBytes(rect,k){let n=0;eachSheet(rect,(x,y,key)=>{if(cache.get(key)?.scale!==k)n+=Math.ceil(sheetSpan(x,map.width)/k)*Math.ceil(sheetSpan(y,map.height)/k)*4;});return n;}
+  // The mask of the cells over area for which test(sheet or undefined, cell index, x, y) holds.
+  function maskOver(area,test,grow=0){
+    const grid=cellGrid(area,map,grow),all={x:grid.x,y:grid.y,width:grid.nx*CELL,height:grid.ny*CELL};
+    eachSheet(all,(sx,sy,key)=>{
+      const e=cache.get(key),nx=Math.ceil(sheetSpan(sx,map.width)/CELL),x1=Math.min(sx+sheetSpan(sx,map.width),all.x+all.width),y1=Math.min(sy+sheetSpan(sy,map.height),all.y+all.height);
+      for(let y=Math.max(sy,all.y);y<y1;y+=CELL)for(let x=Math.max(sx,all.x);x<x1;x+=CELL)if(test(e,(y-sy)/CELL*nx+(x-sx)/CELL,x,y)){grid.mask[(y-all.y)/CELL*grid.nx+(x-all.x)/CELL]=1;grid.count++;}
+    });
+    return grid;
   }
-  function currentFinal(e){return e&&!e.dirty&&!e.fit&&!offLevel(e,detailLevel())&&e.weathered===weatheredView&&(!e.weathered||e.weatherRevB>=rev.B)&&colorCovers(e);}
+  // Whether a cell shows the map as it is now, at the level the zoom asks for.
+  function cellCurrent(){const level=detailLevel(),B=rev.B;return (e,i)=>{const s=e?.cells.source[i];return Boolean(s)&&!e.cells.stale[i]&&!offLevel(s,level)&&(!s.weathered||s.weatherRevB>=B);};}
+  // The cells in view that a final still owes, and the bakes that last drew them ({source: the oldest change a stale cell of it was drawn at}; null for
+  // ground never drawn). Below 100% a drawn pixel is filtered from its neighbors', so the cells around the view count too.
+  function staleGround(area,grow=0){
+    const current=cellCurrent(),owners=new Map();
+    const grid=maskOver(area,(e,i)=>{if(current(e,i))return false;const s=e?.cells.source[i]??null,at=s?e.cells.serial[i]:-1;owners.set(s,Math.min(owners.get(s)??at,at));return true;},grow+(scale<1?CELL:0));
+    return {grid,owners};
+  }
+  // The sheet at (x, y) at level k. One at another level hands its picture over, scaled, until the new pixels replace it cell by cell.
+  function sheetFor(key,x,y,k){
+    const old=cache.get(key);if(old?.scale===k)return old;
+    const width=sheetSpan(x,map.width),height=sheetSpan(y,map.height),bitmap=new OffscreenCanvas(Math.ceil(width/k),Math.ceil(height/k)),picture=bitmap.getContext('2d');
+    if(old){picture.drawImage(old.bitmap,0,0,bitmap.width,bitmap.height);old.bitmap.width=old.bitmap.height=0;cacheBytes-=old.bytes;cache.delete(key);}
+    picture.imageSmoothingEnabled=false;
+    const e={x,y,width,height,bitmap,picture,bytes:bitmap.width*bitmap.height*4,scale:k,weathered:weatheredView,fed:true,cells:old?.cells??createCells(x,y,width,height)};
+    cache.set(key,e);cacheBytes+=e.bytes;return e;
+  }
+  // What changed since the source's cells were read from is stale again.
+  function restale(source,since){
+    const log=changeLog.length>=256&&changeLog[0].serial>since+1?[{rect:null}]:changeLog.filter(c=>c.serial>since);
+    if(log.length)eachSheet(source,(x,y,key)=>{const e=cache.get(key);if(e)for(const c of log)staleCells(e.cells,c.rect,undefined,source);});
+  }
+  // A final bake's pixels go into the sheets under it. A bake that ends after the view went to Fit or changed its weathering is dropped.
+  function composeFinal(picture,source){
+    source.count=0;if(overview||source.weathered!==weatheredView)return;
+    const k=source.scale;
+    eachSheet(source,(x,y,key)=>{
+      const e=sheetFor(key,x,y,k),r=meet(e,source);
+      if(source.finalCostMs==null){const prior=[...new Set(e.cells.source)].find(s=>s&&s.finalCostBudget===gpuBudget&&s.scale===k&&!changedSince(s.serial,source.input,'E'));if(prior){source.finalCostMs=prior.finalCostMs;source.finalCostBudget=prior.finalCostBudget;}}
+      e.picture.drawImage(picture,(r.x-source.x)/k,(r.y-source.y)/k,r.width/k,r.height/k,(r.x-e.x)/k,(r.y-e.y)/k,r.width/k,r.height/k);
+      claimCells(e.cells,r,source,source.serial,dropSource);
+    });
+    sources.add(source);restale(source,source.serial);
+  }
+  // A color-only redraw of a bake (renderColorTiles' region): the cells it still owns, within the part the redraw covered.
+  function recolor(picture,source,region,at,revs,pipelineKey){
+    const fresh=region.fresh??source,kx=region.width/source.width,ky=region.height/source.height;
+    eachSheet(fresh,(x,y,key)=>{
+      const e=cache.get(key);if(!e)return;
+      const own=maskOver(meet(e,fresh),(f,i)=>f===e&&e.cells.source[i]===source);
+      for(const r of maskRects(own)){
+        e.picture.drawImage(picture,region.x+(r.x-source.x)*kx,region.y+(r.y-source.y)*ky,r.width*kx,r.height*ky,(r.x-e.x)/e.scale,(r.y-e.y)/e.scale,r.width/e.scale,r.height/e.scale);
+        claimCells(e.cells,r,source,at);
+      }
+    });
+    Object.assign(source,{serial:at,rev:revs,digest:null,pipelineKey});restale(source,at);
+  }
+  // A source whose inputs check the same as when it was drawn: every cell it owns shows the map as it is now.
+  function keepSource(source,now){
+    Object.assign(source,{serial:now.serial,rev:now.rev,shapeRev:now.shapeRev,weatherRevB:now.weatherRevB});renderer.releaseColorTile(source.color);source.color=null;
+    eachSheet(source,(x,y,key)=>{const c=cache.get(key)?.cells;if(c)for(let i=0;i<c.source.length;i++)if(c.source[i]===source){c.stale[i]=0;c.serial[i]=now.serial;}});
+    restale(source,now.serial);
+  }
+  // Where a preview block shows: not over cells whose final is current or was drawn after it.
   function blockClips(e,v){
-    const clips=[],size=viewChunkSize();
-    for(let y=Math.max(0,Math.floor(v.y/size)*size);y<Math.min(map.height,v.y+v.height);y+=size)for(let x=Math.max(0,Math.floor(v.x/size)*size);x<Math.min(map.width,v.x+v.width);x+=size){
-      const final=cache.get(cacheKey({x,y},size));if(final&&colorCovers(final,v)&&final.weathered===e.weathered&&(!e.weathered||final.weatherRevB>=e.weatherRevB)&&(currentFinal(final)||final.serial>=e.serial))continue;
-      const x0=Math.max(x,e.x,v.x),y0=Math.max(y,e.y,v.y),x1=Math.min(x+size,e.x+e.width,v.x+v.width,map.width),y1=Math.min(y+size,e.y+e.height,v.y+v.height,map.height);
-      if(x1>x0&&y1>y0)clips.push({x:x0,y:y0,width:x1-x0,height:y1-y0});
-    }return clips;
+    const current=cellCurrent(),area=meet(meet(e,v),{x:0,y:0,width:map.width,height:map.height});if(area.width<=0||area.height<=0)return [];
+    return maskRects(maskOver(area,(f,i)=>{const s=f?.cells.source[i];return !(s&&(!e.weathered||s.weatherRevB>=e.weatherRevB)&&(current(f,i)||f.cells.serial[i]>=e.serial));})).map(r=>meet(r,area));
   }
-  function paint(entry,v=state()) {
+  // A sheet's current cells in view; null when that is all of them, so nothing needs clipping.
+  function currentClips(e,v){const current=cellCurrent(),area=meet(e,v),grid=maskOver(area,current);return grid.count===grid.mask.length?null:maskRects(grid);}
+  function paint(entry,v=state(),clips=entry.block?blockClips(entry,v):null) {
     const k=entry.pixel??entry.scale??1,x0=Math.round((entry.x-v.x)*scale),y0=Math.round((entry.y-v.y)*scale),x1=Math.round((entry.x+entry.bitmap.width*k-v.x)*scale),y1=Math.round((entry.y+entry.bitmap.height*k-v.y)*scale);
-    entry.paintedClips=entry.block?blockClips(entry,v):entry.colorRect?[entry.colorRect]:null;
-    if(entry.paintedClips){if(!entry.paintedClips.length)return;g.save();g.beginPath();for(const r of entry.paintedClips)g.rect(Math.round((r.x-v.x)*scale),Math.round((r.y-v.y)*scale),Math.round((r.x+r.width-v.x)*scale)-Math.round((r.x-v.x)*scale),Math.round((r.y+r.height-v.y)*scale)-Math.round((r.y-v.y)*scale));g.clip();}
+    entry.paintedClips=clips;
+    if(clips){if(!clips.length)return;g.save();g.beginPath();for(const r of clips)g.rect(Math.round((r.x-v.x)*scale),Math.round((r.y-v.y)*scale),Math.round((r.x+r.width-v.x)*scale)-Math.round((r.x-v.x)*scale),Math.round((r.y+r.height-v.y)*scale)-Math.round((r.y-v.y)*scale));g.clip();}
     g.imageSmoothingEnabled=scale<1||k*scale<1;g.imageSmoothingQuality='high';g.drawImage(entry.bitmap,x0,y0,x1-x0,y1-y0);
-    if(entry.paintedClips)g.restore();
+    if(clips)g.restore();
+  }
+  // The final bakes for a mask of stale cells: rectangles round them, cut where one would pass `limit` output pixels, the budget beside the
+  // pictures on screen, the device's sizes, or the pages a map's fields can hold at once.
+  let finalCap=Infinity,finalScope='';
+  const capFinals=pixels=>{finalCap=Math.min(finalCap,pixels);};
+  function planFinals(grid,limit){
+    const k=detailLevel(),scope=[gpuBudget,displaySize,k].join(',');if(scope!==finalScope){finalScope=scope;finalCap=Infinity;}
+    const options=drawOptions?.()??api.drawOptions?.()??{},shown=visibleBytes(),base=steadyGPU(),cap=Math.min(limit,finalCap),out=[];
+    const fits=rect=>{
+      const pixels=rect.width*rect.height/(k*k);if(pixels>cap)return false;
+      const q=renderer.requiredRegion({...rect,worldSize:config.worldSize??config.size,worldGrid:config.worldGrid??config.grid},options),e=renderer.estimate(q,rect.width,rect.height,api.maskKeys.length,k);
+      return renderer.withinLimits(q,rect.width,rect.height,k,e)&&e.retainedBytes+e.workingBytes+base+shown+newSheetBytes(rect,k)+pixels*4<=gpuBudget&&(api.feedFits?.(q)??true);
+    };
+    // Where not even one cell fits beside the view, the sheets on screen are what must give way, as a tile at a time.
+    for(const rect of coverRects(grid))out.push(...splitRect(rect,fits)??splitRect(rect,r=>r.width<=256&&r.height<=256));
+    return out;
   }
   const blockKey=(r,level)=>[r.x,r.y,r.width,r.height,level,weatheredView].join(',');
   function dropBlocks(predicate=()=>true){for(const [key,e]of blocks)if(predicate(e)){renderer.releaseColorTile(e.color);blockBytes-=e.bytes;blocks.delete(key);}}
@@ -491,7 +584,7 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
     const limit=colorReserve();if(!limit)return;
     const cost=renderer.colorTileBytes(),at=focus??[v.x+v.width/2,v.y+v.height/2],distance=e=>e.block?-1:Math.hypot(e.x+e.width/2-at[0],e.y+e.height/2-at[1]);
     if(cost>limit)return;
-    for(const e of [...cache.values()].filter(e=>e.color).sort((a,b)=>distance(b)-distance(a))){if(renderer.colorBytes+cost<=limit)break;if(distance(e)<=distance(entry))return;renderer.releaseColorTile(e.color);e.color=null;}
+    for(const e of [...sources].filter(e=>e.color).sort((a,b)=>distance(b)-distance(a))){if(renderer.colorBytes+cost<=limit)break;if(distance(e)<=distance(entry))return;renderer.releaseColorTile(e.color);e.color=null;}
     if(renderer.colorBytes+cost>limit)return;
     const tile=await renderer.retainColorTile();if(tile){tile.serial=entry.serial;tile.block=Boolean(entry.block);tile.rect={x:entry.x,y:entry.y,width:entry.width,height:entry.height};if(changedSince(entry.serial,entry.input,'E'))renderer.releaseColorTile(tile);else entry.color=tile;}
   }
@@ -504,14 +597,30 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
       // Fit images are useful at every zoom. Keep them underneath close-view
       // tiles so newly exposed terrain has a picture without another GPU job.
       if(!overview)for(const e of [...cache.values()].filter(e=>e.fit&&intersects(e,v)).sort((a,b)=>b.scale-a.scale))paint(e,v);
-      for(const [key,e] of cache)if(key===cacheKey(e,size)&&intersects(e,v))paint(e,v);
+      if(!overview)eachSheet(v,(x,y,key)=>{const e=cache.get(key);if(e){hits++;cache.delete(key);cache.set(key,e);}});   // the sheets in view are let go last
+      const shown=[...cache].filter(([key,e])=>key===cacheKey(e,size)&&intersects(e,v)).map(([,e])=>e);
+      for(const e of shown)paint(e,v);
       if(!overview){
-        for(const e of [...blocks.values()].filter(e=>e.weathered===weatheredView&&intersects(e,v)).sort((a,b)=>a.serial-b.serial||b.level-a.level))paint(e,v);
-        for(const [key,e]of cache)if(key===cacheKey(e,size)&&intersects(e,v)&&currentFinal(e))paint(e,v);
+        const over=[...blocks.values()].filter(e=>e.weathered===weatheredView&&intersects(e,v)).sort((a,b)=>a.serial-b.serial||b.level-a.level);
+        for(const e of over)paint(e,v);
+        if(over.length)for(const e of shown)paint(e,v,currentClips(e,v));
       }
       paintedView=viewEpoch;presented(false);
     }
     overlays();
+  }
+  // Finished finals go on screen at the latest camera position. Their sheets are painted whole, so what was filtered from ground that had no
+  // picture yet is drawn again. sweep: a color redraw of the whole view, which no newer preview covers.
+  function showFinals(done,sweep=false){
+    const v=state(),seen=overview?[]:done.filter(e=>e.count>0&&intersects(e,v));if(!seen.length)return;
+    const current=cellCurrent(),whole=paintedView===viewEpoch&&(sweep||seen.every(e=>maskOver(meet(e,v),(f,i)=>f?.cells.source[i]===e&&!current(f,i)).count===0));
+    if(!whole){paintedView=-1;presentView();}
+    else{
+      const sheets=new Map();for(const e of seen)eachSheet(meet(e,v),(x,y,key)=>{const sheet=cache.get(key);if(sheet)sheets.set(key,sheet);});
+      for(const e of sheets.values())paint(e,v,sweep?null:currentClips(e,v));
+      overlays();
+    }
+    presented();
   }
   function presented(fresh=true) {
     api.presented?.(fresh);   // fresh: a newly drawn tile or block is on screen, not only retained ones repainted
@@ -545,68 +654,75 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
       if(holding){api.renderProgress?.('Weathering terrain…');setTimeout(schedule,100);}
       if(!busy){
         if(overview&&!previewReserved){previewReserved=true;api.fitGpuBudget?.();}
-        const size=overview?256*displayLevel():viewChunkSize(),v=state(),jobs=[],token=serial,viewToken=viewEpoch;
+        const v=state(),jobs=[],token=serial,viewToken=viewEpoch;
         const previewing=interacting(),quiet=performance.now()-lastInputAt,at=focus??[v.x+v.width/2,v.y+v.height/2],levelsOn=levels&&api.gpuFeedActive?.();
         // Time edits get an 8 px first view, then the existing 4/2/final ladder.
         const coarseLevel=(previewLattice&&lastInput?.stage==='B'?8:4)*detailLevel();
         dropBlocks(e=>!intersects(e,v));
-        for(const e of cache.values())if(e.color&&(!intersects(e,v)||e.color.retired)){renderer.releaseColorTile(e.color);e.color=null;}
-        for(let y=Math.max(0,Math.floor(v.y/size)-1)*size;y<Math.min(map.height,v.y+v.height+size);y+=size)for(let x=Math.max(0,Math.floor(v.x/size)-1)*size;x<Math.min(map.width,v.x+v.width+size);x+=size)jobs.push({x,y,width:Math.min(size,map.width-x),height:Math.min(size,map.height-y)});
-        const dist=r=>Math.hypot(r.x+r.width/2-at[0],r.y+r.height/2-at[1]);jobs.sort((a,b)=>intersects(b,v)-intersects(a,v)||dist(a)-dist(b));
-        const near={x:v.x-size,y:v.y-size,width:v.width+size*2,height:v.height+size*2};for(const e of cache.values())if(!intersects(e,near))e.heightPatch=null;
-        // Keep the focus tile first, then walk neighboring visible tiles.
-        // Radial order alternates opposite sides of the view and repeatedly
-        // evicts the six-page Time working set on a low-memory map.
-        if(!overview&&!previewing){
-          const n=jobs.filter(r=>intersects(r,v)).length;
-          for(let i=1;i<n;i++){const p=jobs[i-1],distance=r=>(r.x-p.x)**2+(r.y-p.y)**2;let best=i;for(let j=i+1;j<n;j++)if(distance(jobs[j])<distance(jobs[best]))best=j;const [next]=jobs.splice(best,1);jobs.splice(i,0,next);}
+        for(const e of sources)if(e.color&&(!intersects(e,v)||e.color.retired)){renderer.releaseColorTile(e.color);e.color=null;}
+        const dist=r=>Math.hypot(r.x+r.width/2-at[0],r.y+r.height/2-at[1]);
+        // Fit bakes whole tiles of the display level, and the ring around them.
+        const size=256*displayLevel();
+        if(overview){
+          for(let y=Math.max(0,Math.floor(v.y/size)-1)*size;y<Math.min(map.height,v.y+v.height+size);y+=size)for(let x=Math.max(0,Math.floor(v.x/size)-1)*size;x<Math.min(map.width,v.x+v.width+size);x+=size)jobs.push({x,y,width:Math.min(size,map.width-x),height:Math.min(size,map.height-y)});
+          jobs.sort((a,b)=>intersects(b,v)-intersects(a,v)||dist(a)-dist(b));
         }
-        // Finals start with the tiles around the edit and work outward: the ground that visibly changed is final first.
+        const around=viewChunkSize(),near={x:v.x-around,y:v.y-around,width:v.width+around*2,height:v.height+around*2};for(const e of pictures())if(!intersects(e,near))e.heightPatch=null;
+        // Finals start with the ground around the edit and work outward: what visibly changed is final first.
         const editNear=editRect&&!editWide?editSurroundings(editRect):null;
-        const editCore=editNear?{x:editRect.x-32,y:editRect.y-32,width:editRect.width+64,height:editRect.height+64}:null,editTier=r=>!intersects(r,v)?0:intersects(r,editCore)?2:intersects(r,editNear)?1:0;
-        if(editNear)jobs.sort((a,b)=>editTier(b)-editTier(a));
-        const plan=[],stale=jobs.filter(r=>intersects(r,v)&&!currentFinal(cache.get(cacheKey(r,size))));
-        if(!stale.length){editRect=null;editWide=false;draftDue=false;}
-        const colorJobs=lastInput?.stage==='F'&&!holding?stale.filter(r=>colorCurrent(cache.get(cacheKey(r,size)))).sort((a,b)=>cache.get(cacheKey(a,size)).serial-cache.get(cacheKey(b,size)).serial||dist(a)-dist(b)):[];
+        const editCore=editNear?{x:editRect.x-32,y:editRect.y-32,width:editRect.width+64,height:editRect.height+64}:null,editTier=r=>!editNear||!intersects(r,v)?0:intersects(r,editCore)?2:intersects(r,editNear)?1:0;
+        // From the focus, walk neighboring rectangles. Radial order alternates opposite sides of the view and repeatedly
+        // evicts the six-page Time working set on a low-memory map.
+        const walk=rects=>{
+          rects.sort((a,b)=>dist(a)-dist(b));
+          for(let i=1;i<rects.length;i++){const p=rects[i-1],distance=r=>Math.hypot(r.x+r.width/2-p.x-p.width/2,r.y+r.height/2-p.y-p.height/2);let best=i;for(let j=i+1;j<rects.length;j++)if(distance(rects[j])<distance(rects[best]))best=j;const [next]=rects.splice(best,1);rects.splice(i,0,next);}
+          return rects.sort((a,b)=>editTier(b)-editTier(a));
+        };
+        const plan=[],ground=overview?null:staleGround(v),stale=overview||ground.grid.count>0;
+        let owners=ground?.owners??new Map();   // the bakes behind the planned cells
+        if(!stale){editRect=null;editWide=false;draftDue=false;}
+        const colorJobs=lastInput?.stage==='F'&&!holding?[...owners.keys()].filter(e=>e&&colorCurrent(e)).sort((a,b)=>owners.get(a)-owners.get(b)||dist(a)-dist(b)):[];
         // With complete F coverage, refresh the oldest native picture first.
         // A coarse overpaint on every input would erase that progress; partial
         // caches still need its immediate answer for uncovered ground.
-        const allColor=Boolean(colorJobs.length&&colorJobs.length===stale.length);
+        const allColor=Boolean(colorJobs.length&&colorJobs.length===owners.size);
         // A partial cache gets one fast tile, then yields to the whole-view
         // preview. Repeated input must not starve uncovered ground behind F.
         const colorViewCurrent=[...blocks.values()].some(e=>e.level===coarseLevel&&blockCurrent(e)&&coversView(e,v));
-        const colorBlock=stale.length&&lastInput?.stage==='F'&&!holding?[...blocks.values()].find(e=>colorInputCurrent(e)&&!blockCurrent(e)&&coversView(e,v)):null;
+        const colorBlock=stale&&lastInput?.stage==='F'&&!holding?[...blocks.values()].find(e=>colorInputCurrent(e)&&!blockCurrent(e)&&coversView(e,v)):null;
         if(colorBlock&&!allColor)plan.push({rect:{x:colorBlock.x,y:colorBlock.y,width:colorBlock.width,height:colorBlock.height},want:colorBlock.level,block:true});
-        else if(colorJobs.length&&(allColor||!fineSinceCoarse||colorViewCurrent))for(const rect of colorJobs.slice(0,allColor||colorViewCurrent?undefined:1))plan.push({rect,want:detailLevel(),color:true});
+        else if(colorJobs.length&&(allColor||!fineSinceCoarse||colorViewCurrent))for(const source of colorJobs.slice(0,allColor||colorViewCurrent?undefined:1))plan.push({rect:source,want:detailLevel(),color:source});
         else if(overview)for(const rect of jobs)plan.push({rect,want:displayLevel()});
-        else if(!levelsOn)for(const rect of jobs)plan.push({rect,want:1});
-        else if(stale.length){
-          const area=stale.reduce((a,r)=>{const x=Math.min(a.x,r.x),y=Math.min(a.y,r.y);return {x,y,width:Math.max(a.x+a.width,r.x+r.width)-x,height:Math.max(a.y+a.height,r.y+r.height)-y};});
-          const clipped={x:Math.max(area.x,v.x),y:Math.max(area.y,v.y),width:Math.min(area.x+area.width,v.x+v.width)-Math.max(area.x,v.x),height:Math.min(area.y+area.height,v.y+v.height)-Math.max(area.y,v.y)};
+        else if(!levelsOn){
+          const ring=staleGround(v,around);owners=ring.owners;
+          for(const rect of [...walk(planFinals(ground.grid,FINAL_PIXELS)),...walk(planFinals(ring.grid,HELD_PIXELS))])plan.push({rect,want:1,final:true});
+        }else if(stale){
           // Outside the edit's surroundings the retained final tiles stay on screen; with none retained there, the whole stale area is previewed.
+          const level=detailLevel(),current=cellCurrent(),bounds=maskBounds(maskOver(v,(e,i)=>!current(e,i))),clipped=bounds?meet(bounds,v):{x:v.x,y:v.y,width:0,height:0};   // empty: only the cells around the view are owed
+          const previews=level=>bounds?previewPlan(previewArea,level).sort((a,b)=>dist(a)-dist(b)):[];
           const nearX=editNear?Math.max(editNear.x,clipped.x):0,nearY=editNear?Math.max(editNear.y,clipped.y):0;
           const nearArea=editNear?{x:nearX,y:nearY,width:Math.min(editNear.x+editNear.width,clipped.x+clipped.width)-nearX,height:Math.min(editNear.y+editNear.height,clipped.y+clipped.height)-nearY}:null;
-          const retained=e=>e&&e.bitmap&&!e.fit&&!offLevel(e,detailLevel())&&e.weathered===weatheredView;
-          const previewArea=nearArea&&nearArea.width>0&&nearArea.height>0&&stale.every(r=>intersects(r,nearArea)||retained(cache.get(cacheKey(r,size))))?nearArea:clipped;
+          const bare=nearArea&&maskOver(v,(e,i,x,y)=>{const s=e?.cells.source[i];return !(s&&!offLevel(s,level))&&!current(e,i)&&!intersects({x,y,width:CELL,height:CELL},nearArea);}).count>0;
+          const previewArea=nearArea&&nearArea.width>0&&nearArea.height>0&&!bare?nearArea:clipped;
           // Lock the unsplit edit's resolution before budgeting or awaiting GPU work.
           if(gesture&&gesture.previewPixels==null){gesture.previewQuality=quality;gesture.previewPixels=previewPixels(quality,previewArea,detailLevel());gesture.previewPictures=0;previewLoad.reset();}
-          const coarse=previewPlan(previewArea,coarseLevel).sort((a,b)=>dist(a)-dist(b));
+          const coarse=previews(coarseLevel);
           const coarseReady=coarse.every(r=>blockCurrent(blocks.get(blockKey(r,coarseLevel))));
           // F leaves geometry and Time unchanged. Reuse only measured costs
           // from completed final tiles on this same budget and display level.
-          const fineReady=lastInput?.stage==='F'&&(!api.canExport||api.canExport())&&stale.every(r=>{const e=cache.get(cacheKey(r,size));return Number.isFinite(e?.finalCostMs)&&e.finalCostBudget===gpuBudget&&!e.fit&&!offLevel(e,detailLevel())&&e.weathered===weatheredView;});
-          const cheapFinal=fineReady&&cache.get(cacheKey(stale[0],size)).finalCostMs<=50&&!(previewing&&renderer.colorBytes);
+          const fineReady=lastInput?.stage==='F'&&(!api.canExport||api.canExport())&&[...owners.keys()].every(e=>e&&Number.isFinite(e.finalCostMs)&&e.finalCostBudget===gpuBudget&&!offLevel(e,level));
+          const cheapFinal=fineReady&&[...owners.keys()].sort((a,b)=>dist(a)-dist(b))[0].finalCostMs<=50&&!(previewing&&renderer.colorBytes);
           const priorCoarse=coarse.length===1?blocks.get(blockKey(coarse[0],coarseLevel)):null;
           const fineBeforeCoarse=cheapFinal&&!fineSinceCoarse&&priorCoarse&&!changedSince(priorCoarse.serial,priorCoarse.input,'E')&&priorCoarse.weathered===weatheredView&&priorCoarse.weatherRevB>=rev.B&&renderer.specCache.has(renderer.specKey().key);
           if(coarseReady){const keep=new Set(coarse.map(r=>blockKey(r,coarseLevel)));dropBlocks(e=>e.level===coarseLevel&&!keep.has(blockKey(e,e.level)));}
           if(!coarseReady){
-            if(fineBeforeCoarse)plan.push({rect:stale[0],want:detailLevel(),fineTurn:true});
+            if(fineBeforeCoarse)plan.push({rect:walk(planFinals(ground.grid,HELD_PIXELS))[0],want:level,final:true,fineTurn:true});
             for(const rect of coarse)plan.push({rect,want:coarseLevel,block:true});
           }
           else if(released||quiet>=100||cheapFinal){
             // Cheap color finals preserve useful work during a drag. A paged
             // export-ready flag alone cannot certify new shape/Time pages.
-            const middle=coarseLevel>4*detailLevel()?previewPlan(previewArea,4*detailLevel()).sort((a,b)=>dist(a)-dist(b)):[];
+            const middle=coarseLevel>4*detailLevel()?previews(4*level):[];
             if(middle.some(r=>!blockCurrent(blocks.get(blockKey(r,4*detailLevel()))))){
               for(const rect of middle)plan.push({rect,want:4*detailLevel(),block:true});
             }else{
@@ -615,7 +731,7 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
               // at the tile in flight. Finals already measured as cheap (a color edit over kept records) do not wait for it.
               // Zoomed in past 100% the half-level picture is a canonical block as costly as the finals it would precede, so there the finals
               // go without it.
-              const draftOn=2*detailLevel()>=2,draft=previewPlan(previewArea,2*detailLevel()).sort((a,b)=>dist(a)-dist(b)),draftReady=draft.every(r=>blockCurrent(blocks.get(blockKey(r,2*detailLevel()))));
+              const draftOn=2*detailLevel()>=2,draft=previews(2*level),draftReady=draft.every(r=>blockCurrent(blocks.get(blockKey(r,2*detailLevel()))));
               // A draft that cannot be made (no room for it, or its weather still pending) does not hold the finals back for good.
               if(draftReady)draftDue=false;
               const settled=fineReady&&(quiet>=100||cheapFinal),finalNow=settled||(released||quiet>=250)&&(!draftOn||draftReady||quiet>=DRAFT_WAIT);
@@ -630,7 +746,7 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
               }
               else{
                 if(holding||!finalNow)for(const rect of draft)plan.push({rect,want:2*detailLevel(),block:true});
-                if(!holding&&finalNow){for(const rect of jobs)if(intersects(rect,v)&&(released||quiet>=100||cache.get(cacheKey(rect,size))?.finalCostMs<=50))plan.push({rect,want:detailLevel()});}
+                if(!holding&&finalNow){for(const rect of walk(planFinals(ground.grid,previewing?HELD_PIXELS:FINAL_PIXELS)))plan.push({rect,want:level,final:true});}
                 else wakeLadder(Math.max(16,(released||quiet>=250?DRAFT_WAIT:250)-quiet));
               }
             }
@@ -652,43 +768,36 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
           }
           // The ring around the view is baked after a second without input.
           if(quiet<1000)wakeLadder((quiet<250?250:1000)-quiet);
-          else if(!previewing&&!navigating())for(const rect of jobs)if(!intersects(rect,v))plan.push({rect,want:detailLevel()});
+          else if(!previewing&&!navigating()&&detailLevel()===1){const ring=staleGround(v,around);owners=ring.owners;for(const rect of walk(planFinals(ring.grid,HELD_PIXELS)))plan.push({rect,want:1,final:true});}   // a detail level bakes only what is seen: its ring would evict itself
         }
-        // 2c: the dirty final tiles that may keep their pictures are checked first. Each one's inputs are fed and its checksum submitted without
-        // waiting for the GPU, and one wait answers them all. A tile whose checksum differs bakes below without being checked again (missed).
-        const missed=new Set();
-        if(!overview&&!previewing){
-          const checks=[];
+        // 2c: the bakes that may still stand are checked first. Each one's inputs are fed and its checksum submitted without waiting for the
+        // GPU, and one wait answers them all. The rest are planned again without them; a bake whose checksum differs is not checked again for
+        // this change (missed), and one the edit itself went through is not checked at all.
+        if(!overview&&!previewing&&!holding&&plan.some(j=>j.final)){
+          const checks=[],shape=lastInput?.stage==='A'?editRect:null;
           try{
-            for(const {rect,want,block=false,color=false,ready=null} of plan){
+            for(const e of owners.keys()){
               if(suspended||token!==serial||viewToken!==viewEpoch||busy||readWaiting||previewing!==interacting())break;   // a pixel read waits: it goes next (inspectNow)
-              const key=cacheKey(rect,size),e=cache.get(key);
-              if(block||color||ready||holding||!intersects(rect,v)||!e?.dirty||!keepable(e,want,weatheredView))continue;
-              const controller=new AbortController();activeBake={controller,rect};
-              try{const got=await bake(rect,false,controller.signal,()=>token!==serial||busy||viewToken!==viewEpoch&&!intersects(rect,state()),want,false,false,e,true);if(got)checks.push([key,e,got.pending]);else missed.add(key);}
+              if(!e||e.missed===token||!keepable(e,detailLevel(),weatheredView))continue;
+              e.missed=token;if(shape&&intersects(e,shape))continue;
+              const rect={x:e.x,y:e.y,width:e.width,height:e.height},controller=new AbortController();activeBake={controller,rect};
+              try{const got=await bake(rect,false,controller.signal,()=>token!==serial||busy||viewToken!==viewEpoch&&!intersects(rect,state()),detailLevel(),false,false,e,true);if(got)checks.push([e,got.pending]);}
               finally{if(activeBake?.controller===controller)activeBake=null;}
             }
           }finally{
             let any=false;
-            for(const [key,e,pending] of checks){
-              const k=await pending;
-              if(!k||cache.get(key)!==e){missed.add(key);continue;}
-              if(changedSince(k.serial,k.input))k.dirty=true;
-              // The kept entry is new and holds no color record: e's is released, as the main loop does for the entry a bake replaces.
-              renderer.releaseColorTile(e.color);
-              k.bakedAt=performance.now();cache.delete(key);cache.set(key,k);cacheBytes+=k.bytes-e.bytes;any=true;
-            }
-            if(any){paintedView=-1;presentView();overlays();rerun=true;}
+            for(const [e,pending] of checks){const now=await pending;if(now&&e.count>0&&sources.has(e)){keepSource(e,now);any=true;}}
+            if(any){paintedView=-1;presentView();overlays();plan.length=0;rerun=true;}
           }
         }
         // Immutable F inputs survive another F edit. Finish this cheap
         // native sweep without a new rAF wait after every input; a partial
         // cache, geometry/Time edit or navigation still replans immediately.
-        const canContinueColor=color=>color&&allColor&&lastInput?.stage==='F'&&jobs.every(r=>!intersects(r,v)||colorCurrent(cache.get(cacheKey(r,size))));
-        const colorResults=new Map();
-        try{for(const [jobIndex,{rect,want,block=false,fineTurn=false,color=false,ready=null,readyKey=''}] of plan.entries()){
+        const canContinueColor=color=>color&&allColor&&lastInput?.stage==='F'&&[...staleGround(v).owners.keys()].every(e=>e&&colorCurrent(e));
+        const colored=new Set();
+        for(const [jobIndex,{rect,want,block=false,fineTurn=false,final=false,color=null,ready=null,readyKey=''}] of plan.entries()){
           if(suspended||(token!==serial&&!canContinueColor(color))||viewToken!==viewEpoch||busy||readWaiting||previewing!==interacting()){rerun=true;break;}
-          if((previewing||navigating()||want<1)&&!intersects(rect,v))continue;   // a detail level bakes only what is seen: its ring would evict itself
+          if((previewing||navigating())&&!intersects(rect,v))continue;
           if(block){
             const key=blockKey(rect,want),prior=blocks.get(key);if(blockCurrent(prior))continue;
             // Retained weather can answer a shape edit, but cannot answer a new
@@ -732,61 +841,53 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
             finally{if(activeBake?.controller===controller)activeBake=null;}
             continue;
           }
-          if(fineTurn){fineSinceCoarse=true;}
-          const key=cacheKey(rect,size);let e=cache.get(key);let baked=false;
-          const upgrade=want<=1&&e&&(offLevel(e,want)||!overview&&e.weathered!==weatheredView||!colorCovers(e,v));
-          if((!e||e.dirty||upgrade)&&holding&&!overview)continue;
-          if(!e||e.dirty||upgrade){
-            const controller=new AbortController();activeBake={controller,rect};
-            // Scrolling changes the plan, but a tile still in view remains
-            // useful. Keep it running instead of restarting on every input.
-            try{if(color){
-              if(!colorResults.has(key)){
-                const colorSerial=serial,colorRev={...rev},batch=plan.slice(jobIndex,jobIndex+4).filter(j=>j.color&&!j.block&&j.want===want).map(j=>({key:cacheKey(j.rect,size),prior:cache.get(cacheKey(j.rect,size))}));
-                const result=await renderer.renderColorTiles(batch.map(j=>j.prior.color),drawOptions?.()??api.drawOptions?.()??{},v);
-                const snapshots=await Promise.allSettled(result.regions.map(r=>createImageBitmap(result.canvas,r.x,r.y,r.width,r.height,{colorSpaceConversion:'none'})));
-                const failure=snapshots.find(s=>s.status==='rejected');if(failure){for(const s of snapshots)if(s.status==='fulfilled')s.value.close();throw failure.reason;}
-                const bitmaps=snapshots.map(s=>s.value);
-                batch.slice(0,result.regions.length).forEach(({key,prior},i)=>colorResults.set(key,{...prior,digest:null,kept:false,bitmap:bitmaps[i],colorRect:result.regions[i].fresh,serial:colorSerial,rev:colorRev,dirty:changedSince(colorSerial,prior.input),pipelineKey:result.pipelineKey}));
-              }
-              e=colorResults.get(key);colorResults.delete(key);
-            }else{e=await bake(rect,false,controller.signal,()=>token!==serial||busy||viewToken!==viewEpoch&&!intersects(rect,state()),want,overview,false,missed.has(key)?null:e);if(e&&!overview&&!e.kept)await retainColor(e);}}
+          if(color){
+            // The bakes that kept their color inputs are redrawn up to four at a time, into the cells they own.
+            if(colored.has(color))continue;
+            const batch=plan.slice(jobIndex).filter(j=>j.color&&!colored.has(j.color)).slice(0,4).map(j=>j.color),colorSerial=serial,colorRev={...rev},controller=new AbortController();activeBake={controller,rect};
+            try{
+              const seen=staleGround(v).grid,result=await renderer.renderColorTiles(batch.map(e=>e.color),drawOptions?.()??api.drawOptions?.()??{},{x:seen.x,y:seen.y,width:seen.nx*CELL,height:seen.ny*CELL,scale});
+              batch.slice(0,result.regions.length).forEach((e,i)=>{colored.add(e);if(!overview&&e.weathered===weatheredView)recolor(result.canvas,e,result.regions[i],colorSerial,colorRev,result.pipelineKey);});
+            }finally{if(activeBake?.controller===controller)activeBake=null;}
+            fineSinceCoarse=true;rerun=true;
+            showFinals(batch,canContinueColor(color));
+            if((token!==serial&&!canContinueColor(color))||viewToken!==viewEpoch){rerun=true;break;}
+            continue;
+          }
+          if(final){
+            if(fineTurn)fineSinceCoarse=true;
+            if(holding)continue;
+            const controller=new AbortController();activeBake={controller,rect};let e;
+            // Scrolling changes the plan, but ground still in view remains useful. Keep it running instead of restarting on every input.
+            try{e=await bake(rect,false,controller.signal,()=>token!==serial||busy||viewToken!==viewEpoch&&!intersects(rect,state()),want,false,false,null,false,{pixelScale:want,fastRaster:false},false,composeFinal);}
             catch(err){if(want<1&&String(err.message).includes('of GPU memory')){finest=want*2;rerun=true;break;}throw err;}   // fall back to the next coarser level, never the banner
             finally{if(activeBake?.controller===controller)activeBake=null;}
             // Keep the focus source resident while its pipeline finishes.
             // Preparing the rest would evict it before the first final draw.
             if(!e){if(!pipelineWaits.has(renderer.specKey().key))rerun=true;break;}
-            baked=true;if(token!==serial){
-            // Keep a completed preview even if a newer input touched it. It remains dirty until the latest revision is baked.
-            if(e.fed&&changedSince(e.serial,e.input))e.dirty=true;
-            if(!e.fed){e.bitmap.close?.();break;}
+            rerun=true;if(lastInput?.stage==='F')fineSinceCoarse=true;
+            if(e.count){showFinals([e]);await retainColor(e);}
+            if(token!==serial||viewToken!==viewEpoch)break;
+            continue;
           }
-          // The image it replaces (a quarter one) is dropped now that the final one is in hand.
-          const prior=cache.get(key);
-          if(prior?.finalCostBudget===gpuBudget&&e.scale===prior.scale&&!changedSince(prior.serial,e.input,'E')){e.finalCostMs??=prior.finalCostMs;e.finalCostBudget??=prior.finalCostBudget;}
-          if(prior){if(prior.color!==e.color)renderer.releaseColorTile(prior.color);if(prior.bitmap!==e.bitmap)prior.bitmap.close?.();cacheBytes-=prior.bytes;cache.delete(key);}
-          e.bakedAt=performance.now();cache.set(key,e);cacheBytes+=e.bytes;rerun=true;}
-          else{hits++;cache.delete(key);cache.set(key,e);if(!e.heightPatch&&!e.fed){const input=await region({...rect,worldSize:config.worldSize??config.size,worldGrid:config.worldGrid??config.grid},drawOptions?.()??api.drawOptions?.()??{},undefined,weatheredView);checkHeap(input);e.heightPatch=keepHeight(input);}}
-          if(baked&&lastInput?.stage==='F')fineSinceCoarse=true;
-          if(cache.get(key)!==e)break;
-          if(!baked)continue;   // The retained tiles were painted together above; only fresh tiles need another presentation.
-          const current=state(),currentSize=overview?256*displayLevel():viewChunkSize();
-          if(key===cacheKey(rect,currentSize)&&intersects(rect,current)){
-            // A completed tile belongs at the latest camera coordinates, even
-            // when input moved the view while its fields or image were pending.
-            // A complete F sweep has not painted a newer coarse block. Its
-            // finished tile can replace this rectangle even if another F edit
-            // arrived; geometry/Time results still need stale-image clipping.
-            if(paintedView!==viewEpoch||!currentFinal(e)&&!canContinueColor(color)){paintedView=-1;presentView();}
-            else{paint(e,current);overlays();}
+          const key=cacheKey(rect,size);let e=cache.get(key);
+          if(e&&!e.dirty){hits++;cache.delete(key);cache.set(key,e);continue;}
+          const controller=new AbortController();activeBake={controller,rect};
+          try{e=await bake(rect,false,controller.signal,()=>token!==serial||busy||viewToken!==viewEpoch&&!intersects(rect,state()),want,overview);}
+          finally{if(activeBake?.controller===controller)activeBake=null;}
+          if(!e){if(!pipelineWaits.has(renderer.specKey().key))rerun=true;break;}
+          // Keep a completed picture even if a newer input touched it. It remains dirty until the latest revision is baked.
+          if(token!==serial){if(!e.fed){e.bitmap.close?.();break;}if(changedSince(e.serial,e.input))e.dirty=true;}
+          const prior=cache.get(key);if(prior){prior.bitmap.close?.();cacheBytes-=prior.bytes;cache.delete(key);}
+          e.bakedAt=performance.now();cache.set(key,e);cacheBytes+=e.bytes;rerun=true;
+          const now=state();
+          if(overview&&key===cacheKey(rect,256*displayLevel())&&intersects(rect,now)){
+            // A completed tile belongs at the latest camera coordinates, even when input moved the view while it was pending.
+            if(paintedView!==viewEpoch||e.dirty){paintedView=-1;presentView();}else{paint(e,now);overlays();}
             presented();
           }
-          if((token!==serial&&!canContinueColor(color))||viewToken!==viewEpoch){rerun=true;break;}
-          // Each next chunk/color job awaits the preceding GPU completion;
-          // snapshots also yield to the browser. An extra timer/task between
-          // them only delays the sweep.
+          if(token!==serial||viewToken!==viewEpoch)break;
         }
-        }finally{for(const e of colorResults.values())e.bitmap.close?.();}
         // Generated deposits and vents sit where the export puts them and take their colors from the export art under them
         // (sculpt-features.js): one anchor read or one 128 px patch per idle frame, after the view's own images and only once the
         // weather the export reads is in.
@@ -804,7 +905,7 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
   }
   function recoverAllocation(error){
     if(!(error instanceof TerrainMemoryError)||!terrainBudget.lower('a GPU allocation failure'))return false;
-    renderer.evict();for(const e of cache.values())e.color=null;dropBlocks();previewLattice?.clear();for(const [key,e]of cache)if(!intersects(e,state()))remove(key);
+    renderer.evict();for(const e of sources)e.color=null;dropBlocks();previewLattice?.clear();for(const [key,e]of cache)if(!intersects(e,state()))remove(key);
     gpuBudget=terrainBudget.mb*MB;find('[data-gpu]').value=terrainBudget.mb;
     api.fitGpuBudget?.();configureChunks();paintedView=-1;schedule();return true;
   }
@@ -1199,6 +1300,19 @@ export async function mountMapCanvas({config,canvas,overlay,api,drawOptions}) {
     if(gpuResident()+bytes>gpuBudget)previewLattice.clear();
     return true;
   }
-  const result={holdShapes,geometry,inspect,offMap,client,refineWhileHeld:()=>interacting()&&gesture?.type!=='stroke'&&performance.now()-lastInputAt>=250,artPoint:event=>{const p=screen(event);return {x:p.x,y:p.z};},setSuspended,get suspended(){return suspended;},renderer,passability,minimumBytes,prepareTime,foregroundPending,previewWorkPending:()=>Boolean(activeBake?.preview)||draftDue&&performance.now()-lastInputAt<DRAFT_LEAD,gpuWorkPending:()=>drawing||renderer.busy,prepareBackground:bytes=>{if(suspended||drawing||renderer.busy||foregroundPending())return false;if(gpuResident()+bytes>gpuBudget)renderer.evict();return gpuResident()+bytes<=gpuBudget;},schedule,resize,pick,view:state,stats:metrics,heightSample,sampleHeights,exportChunks,setBusy,features,metadata,changed,dirty:()=>lastInput?structuredClone(lastInput):null,recoverMemory,failNextWorkingAllocation:()=>{renderer.failWorkingAllocation=true;},releaseInput:()=>{released=true;schedule();},blockSnapshot:()=>[...blocks.values()].map(({bitmap,...e})=>e),get serial(){return serial;},get rev(){return {...rev};},zoom,idle,debugBake:async(rect,level=1,exportArt=false)=>{await idle();const e=await heldBake(rect,exportArt,undefined,null,level);return e.bitmap;},setBudgets:({gpuMB=gpuBudget/MB,heapMB=heapBudget/MB}={})=>{find('[data-gpu]').value=gpuMB;find('[data-heap]').value=heapMB;budgets({target:find('[data-gpu]')});},resetMetrics:()=>{peakGPU=peakHeap=peakAccountedHeap=0;strokeTimes.length=frameTimes.length=0;},get cacheKeys(){return [...cache.keys()];},cacheSnapshot:()=>[...cache].map(([key,e])=>({key,x:e.x,y:e.y,width:e.width,height:e.height,dirty:Boolean(e.dirty||e.weathered&&!(e.weatherRevB>=rev.B)||!colorCovers(e)),colorRect:e.colorRect,serial:e.serial,rev:e.rev,shapeRev:e.shapeRev,weatherRevB:e.weatherRevB,finalCostMs:e.finalCostMs,finalCostBudget:e.finalCostBudget,fit:e.fit,level:e.level,scale:e.scale,input:e.input}))};
+  // The close view's sheets as the checks read them (repro/perf.mjs, zoom.mjs): dirty while a cell in view (off view: any it holds) is owed a
+  // final, and the oldest of the bakes behind those cells.
+  function cacheSnapshot(){
+    const v=state(),current=cellCurrent();
+    return [...cache].map(([key,e])=>{
+      let from=e,dirty=Boolean(e.dirty||e.weathered&&!(e.weatherRevB>=rev.B));
+      if(e.cells){
+        const seen=!overview&&intersects(e,v);from=null;dirty=false;
+        maskOver(seen?meet(e,v):e,(f,i)=>{const s=e.cells.source[i];if((s||seen)&&!(f===e&&current(e,i)))dirty=true;if(s&&(!from||s.serial<from.serial))from=s;return false;});
+      }
+      return {key,x:e.x,y:e.y,width:e.width,height:e.height,dirty,serial:from?.serial,rev:from?.rev,shapeRev:from?.shapeRev,weatherRevB:from?.weatherRevB,finalCostMs:from?.finalCostMs,finalCostBudget:from?.finalCostBudget,fit:e.fit,level:e.level??e.scale,scale:e.scale,input:from?.input};
+    });
+  }
+  const result={holdShapes,geometry,inspect,offMap,client,refineWhileHeld:()=>interacting()&&gesture?.type!=='stroke'&&performance.now()-lastInputAt>=250,artPoint:event=>{const p=screen(event);return {x:p.x,y:p.z};},setSuspended,get suspended(){return suspended;},renderer,passability,minimumBytes,prepareTime,foregroundPending,previewWorkPending:()=>Boolean(activeBake?.preview)||draftDue&&performance.now()-lastInputAt<DRAFT_LEAD,gpuWorkPending:()=>drawing||renderer.busy,prepareBackground:bytes=>{if(suspended||drawing||renderer.busy||foregroundPending())return false;if(gpuResident()+bytes>gpuBudget)renderer.evict();return gpuResident()+bytes<=gpuBudget;},schedule,resize,pick,view:state,stats:metrics,heightSample,sampleHeights,exportChunks,setBusy,features,metadata,changed,dirty:()=>lastInput?structuredClone(lastInput):null,recoverMemory,failNextWorkingAllocation:()=>{renderer.failWorkingAllocation=true;},releaseInput:()=>{released=true;schedule();},blockSnapshot:()=>[...blocks.values()].map(({bitmap,...e})=>e),get serial(){return serial;},get rev(){return {...rev};},zoom,idle,debugBake:async(rect,level=1,exportArt=false)=>{await idle();const e=await heldBake(rect,exportArt,undefined,null,level);return e.bitmap;},setBudgets:({gpuMB=gpuBudget/MB,heapMB=heapBudget/MB}={})=>{find('[data-gpu]').value=gpuMB;find('[data-heap]').value=heapMB;budgets({target:find('[data-gpu]')});},resetMetrics:()=>{peakGPU=peakHeap=peakAccountedHeap=0;strokeTimes.length=frameTimes.length=0;},get cacheKeys(){return [...cache.keys()];},cacheSnapshot};
   window.sculptCanvas=result;resize();budgets();return result;
 }

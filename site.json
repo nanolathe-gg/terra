@@ -110,6 +110,7 @@
     "sculpt-feature-fire.js",
     "sculpt-feature-worker.js",
     "sculpt-canvas.js",
+    "sculpt-view-cells.js",
     "sculpt-passability.js",
     "sculpt-passability-view.js",
     "sculpt-share.js",

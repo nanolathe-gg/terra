@@ -815,8 +815,8 @@ export class TerrainRenderer {
     const textures = INPUT_TEXTURES.map(k => this[k]);
     if (textures.some(t => !t)) return Promise.resolve(null);
     const sums = this.textureSums(textures.map(texture => ({texture})));
-    // The per-chunk uniforms are left out: the draw sets them from this tile's region and inputs (the bake writes looseGrid after this
-    // point, so until then it holds the previous tile's), and both are already in the checksum.
+    // The per-chunk uniforms are left out: the draw sets them from this tile's region and inputs (the bake writes looseGrid and
+    // rockWeatherGrid after this point, so until then they hold the previous tile's), and both are already in the checksum.
     const bytes = new Uint8Array(this.uniformData.slice(0));
     for (const name of PER_CHUNK_UNIFORMS) { const f = this.layout.fields.get(name); if (f) bytes.fill(0, f.offset, f.offset + uniformSpan(f)); }
     let ca = 0x811c9dc5, cb = 0x01000193;
