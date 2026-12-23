@@ -245,13 +245,18 @@ whole tiles on every small edit.
 ### Rendering and responsiveness
 
 The canvas (`sculpt-canvas.js`, `sculpt-chunk-renderer.js`,
-`sculpt-renderer.js`) bakes 512-pixel chunks and shows 256-pixel tiles.
-Visible tiles render first, at a coarse preview level while a stroke is held
-and at final detail after release. Off-screen tiles come later. Tiles cache
-under a checksum of everything they read (`inputDigest`; the guard in
-`sculpt-digest-guard.js`), so unchanged tiles are reused. GPU and heap use
-are accounted against budgets (`sculpt-memory.js`), and a level that does not
-fit falls back to a coarser one. Export always waits for the final level.
+`sculpt-renderer.js`) draws the view first, at a coarse preview level while a
+stroke is held and at final detail after release. A pixel does not depend on
+the rectangle it was drawn in, so a final is drawn as the view itself, in one
+or two large rectangles, not as map tiles. Its pixels are kept in 512-pixel
+sheets made of 32-pixel cells (`sculpt-view-cells.js`). An edit makes stale
+only the cells that read the changed ground, and a scroll draws only the
+cells it uncovers. The ground around the view comes later. Each drawn
+rectangle keeps a checksum of everything it read (`inputDigest`; the guard in
+`sculpt-digest-guard.js`), so one whose inputs did not change is kept. GPU and
+heap use are accounted against budgets (`sculpt-memory.js`), and a level that
+does not fit falls back to a coarser one. Export always waits for the final
+level.
 
 ### Maps, saves and sharing
 

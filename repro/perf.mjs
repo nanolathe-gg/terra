@@ -119,7 +119,7 @@ function hooks(){
   P.tag=entry=>{if(typeof entry.serial==='number')return;entry.__lpSerial??=P.appliedSerial;entry.__lpRev??=window.sculptRegion?.stats().revision;entry.__lpFeedSerial??=entry.__lpSerial;};
   // Observe actual tile paints. Pixel verification runs after timing stops;
   // reading a bitmap here would add 20-30 ms and change queue backpressure.
-  const seen=new WeakSet(),closeBitmap=ImageBitmap.prototype.close;
+  const seen=new WeakMap(),closeBitmap=ImageBitmap.prototype.close;
   P.held=new WeakSet();P.deferred=new Set();P.pixelPaints=[];P.extraBitmapBytes=0;P.peakExtraBitmapBytes=0;P.retainedBlockCanvasBytes=0;
   ImageBitmap.prototype.close=function(){
     if((P.active||P.stoppedAt&&!P.pixelReady)&&P.held.has(this)){if(!P.deferred.has(this)){P.deferred.add(this);P.extraBitmapBytes+=this.width*this.height*4;P.peakExtraBitmapBytes=Math.max(P.peakExtraBitmapBytes,P.extraBitmapBytes);}return;}
@@ -140,12 +140,33 @@ function hooks(){
     P.pixelReady=true;P.pixelObserverMs=now()-started;
     for(const bitmap of P.deferred)closeBitmap.call(bitmap);P.deferred.clear();P.extraBitmapBytes=0;
   };
+  // A sheet (sculpt-view-cells.js) holds the pixels of several bakes and is drawn into again: each bake's cells in view are a paint of their
+  // own, with that bake's metadata, from a copy taken now.
   P.paint=(entry,v)=>{
     if(!P.active||!intersects(entry,v))return;
+    if(!entry.cells){P.paintPicture(entry,v);return;}
+    const {source,stale}=entry.cells,CELL=32,nx=Math.ceil(entry.width/CELL),groups=new Map();
+    for(const clip of entry.paintedClips??[entry]){
+      const r=coverage.intersect(clip,v);if(!r)continue;
+      const x0=Math.floor((r.x-entry.x)/CELL),x1=Math.ceil((r.x+r.width-entry.x)/CELL),y1=Math.ceil((r.y+r.height-entry.y)/CELL);
+      for(let y=Math.floor((r.y-entry.y)/CELL);y<y1;y++)for(let x=x0,end;x<x1;x=end){
+        const s=source[y*nx+x];end=x+1;while(end<x1&&source[y*nx+end]===s)end++;
+        if(!s)continue;
+        const g=groups.get(s)??{clips:[],stale:false};groups.set(s,g);for(let i=x;i<end;i++)g.stale||=Boolean(stale[y*nx+i]);
+        const run=coverage.intersect({x:entry.x+x*CELL,y:entry.y+y*CELL,width:(end-x)*CELL,height:CELL},r),above=g.clips.at(-1);
+        if(above&&above.x===run.x&&above.width===run.width&&above.y+above.height===run.y)above.height+=run.height;else g.clips.push(run);
+      }
+    }
+    if(!groups.size)return;
+    const bitmap=new OffscreenCanvas(entry.bitmap.width,entry.bitmap.height);bitmap.getContext('2d').drawImage(entry.bitmap,0,0);
+    P.extraBitmapBytes+=bitmap.width*bitmap.height*4;P.peakExtraBitmapBytes=Math.max(P.peakExtraBitmapBytes,P.extraBitmapBytes);
+    for(const [s,g]of groups)P.paintPicture({...s,x:entry.x,y:entry.y,width:entry.width,height:entry.height,bitmap,paintedClips:g.clips,dirty:g.stale,made:s},v);
+  };
+  P.paintPicture=(entry,v)=>{
     const key=entry.x+','+entry.y,clips=(entry.paintedClips??[entry]).map(r=>coverage.intersect(r,v)).filter(Boolean);
     if(!clips.length)return;
     const native=typeof entry.serial==='number',metadata={serial:native?entry.serial:entry.__lpSerial??0,worldRev:native?entry.rev:null,canvasSerial:native?sculptCanvas.serial:null,eligible:!entry.fit||v.overview,weatherRevB:entry.weatherRevB,current:native?!entry.dirty:null,feedSerial:entry.__lpFeedSerial,rev:native?entry.shapeRev:entry.__lpRev,seq:entry.seq,prep:entry.__lpPrep,level:entry.level??entry.scale??1,weathered:entry.weathered,dirty:!!entry.dirty};
-    const fresh=!seen.has(entry.bitmap);if(fresh){P.freshPicture=true;seen.add(entry.bitmap);P.held.add(entry.bitmap);if(entry.block)P.retainedBlockCanvasBytes+=entry.bitmap.width*entry.bitmap.height*4;}
+    const made=entry.made??entry.bitmap,fresh=!seen.has(made)||entry.made&&!entry.digest&&seen.get(made)!==entry.serial;if(fresh){P.freshPicture=true;seen.set(made,entry.serial);P.held.add(entry.bitmap);if(entry.block)P.retainedBlockCanvasBytes+=entry.bitmap.width*entry.bitmap.height*4;}
     const event=P.mark('paint',{key,x:entry.x,y:entry.y,width:entry.width,height:entry.height,...metadata,clips,changed:null});
     P.pixelPaints.push({event,bitmap:entry.bitmap,rect:{x:entry.x,y:entry.y},clips,level:entry.pixel??entry.scale??1,view:{...v}});
     for(const r of clips)coverage.paint(r,metadata);

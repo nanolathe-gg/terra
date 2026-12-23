@@ -9,7 +9,7 @@
     "sculpt-noise.js", "sculpt-gates.js", "sculpt-digest-guard.js", "sculpt-shape-presets.js",
     "sculpt-rock-presets.js", "sculpt-scene.js", "sculpt-river.js",
     "sculpt-paths.js", "sculpt-chunk-renderer.js", "sculpt-canvas.js",
-    "sculpt-preview.js", "sculpt-map.js", "sculpt-knobs.js",
+    "sculpt-view-cells.js", "sculpt-preview.js", "sculpt-map.js", "sculpt-knobs.js",
     "sculpt-control-schema.js", "sculpt-help-examples.js",
     "sculpt-tools.js", "sculpt-change-map.js", "sculpt-memory.js",
     "repro/ui-previews.mjs", "repro/control-previews.mjs", "repro/headless.mjs", "repro/png.mjs", "internal/site/config.go"

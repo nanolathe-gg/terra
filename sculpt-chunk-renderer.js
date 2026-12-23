@@ -30,6 +30,8 @@ export function alignedFieldRegion(region,scale=1){
   const width=endX-x+1,height=endY-y+1;
   return x===region.fieldsX&&y===region.fieldsY&&width===region.fieldsWidth&&height===region.fieldsHeight?region:{...region,fieldsX:x,fieldsY:y,fieldsWidth:width,fieldsHeight:height};
 }
+// The field window's own inputs beyond the window (requiredRegion).
+const inputReach=reach=>Math.max(reach.bake,reach.direct-reach.draw,reach.far-reach.draw,reach.look-reach.draw,5);
 const ROCK_WORKING=['owned','final','source','rim','key'];
 const COLOR_INPUT_PACK=`
 @group(0) @binding(0) var masks:texture_2d_array<f32>;
@@ -179,7 +181,7 @@ export class ChunkTerrainRenderer extends TerrainRenderer {
     // which native height/material inputs a screen rectangle needs.
     const fieldsX=clamp(Math.floor(x-reach.draw)-1,0,size-1),fieldsY=clamp(Math.floor(y+shift+reach.projection[0]-reach.draw)-1,0,size-1);
     const fieldsEndX=clamp(Math.ceil(x+width+reach.draw)+1,0,size-1),fieldsEndY=clamp(Math.ceil(y+shift+height+reach.projection[1]+reach.draw)+1,0,size-1);
-    const input=Math.max(reach.bake,reach.direct-reach.draw,reach.far-reach.draw,reach.look-reach.draw,5);
+    const input=inputReach(reach);
     // One extra grid sample covers linear filtering, including weatherAt's
     // deliberately corner-based (rather than texel-centred) UVs.
     const gx0=clamp(Math.floor((fieldsX-input)/spacing)-1,0,grid-1),gy0=clamp(Math.floor((fieldsY-input)/spacing)-1,0,grid-1);
@@ -188,6 +190,19 @@ export class ChunkTerrainRenderer extends TerrainRenderer {
       gridOrigin:[gx0*spacing,gy0*spacing],gridWidth:gx1-gx0+1,gridHeight:gy1-gy0+1,gridSpacing:spacing,worldSize:size,worldGrid:grid,
       fieldsX,fieldsY,fieldsWidth:fieldsEndX-fieldsX+1,fieldsHeight:fieldsEndY-fieldsY+1,
       screenOrigin:[x,y+shift],reach};
+  }
+  // How far beyond a pixel its picture reads, whatever rectangle it is drawn in: requiredRegion's aprons, with room for the lattice's rounding.
+  // An edit further away than this leaves the pixel as it is (sculpt-view-cells.js staleCells).
+  inputApron(request) {
+    const size=request.worldSize??this.config.worldSize??this.size,grid=request.worldGrid??this.config.worldGrid??this.grid,spacing=(size-1)/(grid-1);
+    const shift=request.exportArt?Math.floor(this.config.baseHeight/2):0,reach=this.reaches(request.heightBounds),side=reach.draw+inputReach(reach)+3+2*spacing;
+    return {left:side,right:side,top:side-shift-reach.projection[0],bottom:side+shift+reach.projection[1]};
+  }
+  // Whether one bake of a region fits the device's textures and storage bindings (e: estimate()'s answer for it).
+  withinLimits(region,width,height,scale,e) {
+    region=alignedFieldRegion(region,scale);const raster=scale<1?scale:Math.max(1,scale/2);
+    return Math.max(fieldDimension(region.fieldsWidth,scale),fieldDimension(region.fieldsHeight,scale),region.gridWidth,region.gridHeight,Math.ceil(width/raster)+2,Math.ceil(height/raster)+2)<=this.limit&&
+      e.geometryRecord<=this.device.limits.maxStorageBufferBindingSize;
   }
   // Relief and cached output use scale s. Color is evaluated at up to four
   // native samples per output pixel, then filtered after shading and palette mapping.

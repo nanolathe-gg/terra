@@ -1812,6 +1812,15 @@ export function createPagedFields(opts) {
     planes: () => null, engine: () => engine, gpuBuffers: () => null,
     gpuReady: () => Promise.resolve(), gpuQuiet: () => Promise.resolve(), gpuPending: () => false,
     settle,
+    // Whether a bake's lattice (requiredRegion) stays within the pages the fields hold at once: past the caps its pinned pages would go over the
+    // GPU budget and put each other out. As many as a 512 px bake reads always do. The staging set may have to grow for it.
+    feedFits(region) {
+      const r = clip({x0: Math.round(region.gridOrigin[0] / spacing), y0: Math.round(region.gridOrigin[1] / spacing), x1: Math.round(region.gridOrigin[0] / spacing) + region.gridWidth - 1, y1: Math.round(region.gridOrigin[1] / spacing) + region.gridHeight - 1});
+      const pages = ((r.x1 >> SHIFT) - (r.x0 >> SHIFT) + 1) * ((r.y1 >> SHIFT) - (r.y0 >> SHIFT) + 1);
+      if (pages > Math.max(FEED_PAGES, Math.min(SHAPE_PAGES, WEATHER_PAGES))) return false;
+      const grown = region.gridWidth * region.gridHeight * STAGING_CELL - Math.max(STAGING_BYTES, staging?.bytes || 0);
+      return grown <= 0 || grown <= available(true) - gpuBytes();
+    },
     // the map canvas's feed: pages ready for `rect` (cells), and a gather to encode into the bake's encoder
     async feedSource(rect, wantWeather, {signal} = {}) {
       const lease = await prepareRect(rect, wantWeather && Boolean(time), signal);stagingPins++;
