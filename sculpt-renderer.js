@@ -297,6 +297,9 @@ export class TerrainRenderer {
     this.outputPaletteBuffer();
     this.textures.noise = this.noiseTexture();
     await this.genericModules;
+    // The draw's pipelines take as long as the materials' and wait for nothing: asked for here, they compile beside them, not after the first
+    // draw's wait. A failure is reported by the draw that needs them.
+    this.buildMask(0).catch(() => {});
     this.generationMs = performance.now() - generation;
     const variant = new URLSearchParams(location.search);
     // H4: the engine's own knob values go in first, over the world's, under the page's query.
