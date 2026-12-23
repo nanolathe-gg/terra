@@ -2,7 +2,7 @@
 // world fixes most of them, so each test becomes a WGSL `override` bool and the pipeline is built with the values it has now, cached by the
 // string of those bools. Every other read of a uniform stays a uniform read: the continuous values do not make a new pipeline.
 // The uniforms the chunk renderer sets for each chunk, or the GPU writes (the eight painted flags), are never gates.
-export const PER_CHUNK_UNIFORMS = new Set(['grid', 'looseGrid', 'paintOn', 'scatterOn', 'styleOn', 'waterOn', 'lumpOn', 'overrideOn', 'rockIdOn', 'groundIdOn']);
+export const PER_CHUNK_UNIFORMS = new Set(['grid', 'looseGrid', 'rockWeatherGrid', 'paintOn', 'scatterOn', 'styleOn', 'waterOn', 'lumpOn', 'overrideOn', 'rockIdOn', 'groundIdOn']);
 const isPerChunk = name => PER_CHUNK_UNIFORMS.has(name) || name.startsWith('chunk');
 
 const COMPARE = {'>': (a, b) => a > b, '<': (a, b) => a < b, '>=': (a, b) => a >= b, '<=': (a, b) => a <= b, '==': (a, b) => a === b, '!=': (a, b) => a !== b};
@@ -206,7 +206,7 @@ export function uniformStages(modules) {
 // coordinates are absent, including the aliases of slot 0 in the Rock table.
 export function worldUniformDelta(before,after,layout,stages) {
   const previous=before??new Uint32Array(after.byteLength/4),next=new Uint32Array(after),table=layout.fields.get('rock'),fields=[],slots=new Set();let stage=null;
-  const perChunk=new Set([...PER_CHUNK_UNIFORMS,'weatherMaps','materialReady','transitionBody','rockWeatherGrid']);
+  const perChunk=new Set([...PER_CHUNK_UNIFORMS,'weatherMaps','materialReady','transitionBody']);
   const differs=(f,offset=f.offset)=>{
     for(let i=0;i<f.count;i++)for(let j=0;j<f.width;j++){const k=(offset+i*f.stride)/4+j;if(previous[k]!==next[k])return true;}return false;
   };

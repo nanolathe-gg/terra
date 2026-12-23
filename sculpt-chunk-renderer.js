@@ -580,7 +580,7 @@ export class ChunkTerrainRenderer extends TerrainRenderer {
       // A material whose colors changed (an edit of stage F: sculpt.js setRendererMaterials) is generated again before it is drawn.
       this.syncMaterialCache();
       for(const tile of tiles){
-        const cpu=tile.cpu.slice(0),skip=new Set([...PER_CHUNK_UNIFORMS,'weatherMaps','materialReady','transitionBody','rockWeatherGrid']),rock=this.layout.fields.get('rock');
+        const cpu=tile.cpu.slice(0),skip=new Set([...PER_CHUNK_UNIFORMS,'weatherMaps','materialReady','transitionBody']),rock=this.layout.fields.get('rock');
         for(const [name,f]of this.layout.fields){
           if(skip.has(name)||name.startsWith('chunk')||name!=='rock'&&rock&&f.offset>=rock.offset&&f.offset<rock.offset+rock.count*rock.stride)continue;
           const bytes=f.kind==='struct'?f.count*f.stride:(f.count-1)*f.stride+f.width*4;new Uint8Array(cpu,f.offset,bytes).set(new Uint8Array(this.uniformData,f.offset,bytes));
